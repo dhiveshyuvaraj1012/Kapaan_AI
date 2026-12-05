@@ -1,0 +1,2361 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { User } from "firebase/auth";
+import {
+  AlertCircle,
+  AlertOctagon,
+  BarChart3,
+  Cable,
+  Lock,
+  LogOut,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneOff,
+  Settings2,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Unlock,
+  Volume2,
+  X,
+} from "lucide-react";
+import {
+  DEFAULT_CONSENT_PREFERENCES,
+  DEFAULT_RESIDENT_PROFILE,
+  INITIAL_DELIVERY_ORDERS,
+  type AddressLockState,
+  type AgentExecutionLogEntry,
+  type ConsentCheckRequest,
+  type ConsentDecisionRecordEntry,
+  type ConsentPreferences,
+  type DeliveryOrder,
+  type DeliveryPlatform,
+  type GovernanceRole,
+  type IncidentEntry,
+  type OrderStatus,
+  type PolicyRule,
+  type ResidentProfile,
+  type ResidentWebhookDecision,
+  type RiskLevel,
+  type UsageMetricEntry,
+} from "./data/mockOrders";
+import {
+  prewarmCallAudio,
+  releasePrewarmedAudio,
+  useLiveCall,
+  type CallUsageSummary,
+  type LiveToolCall,
+  type PrewarmedAudio,
+} from "./hooks/useLiveCall";
+import { AuthGate } from "./components/AuthGate";
+import { EconomicsPanel } from "./components/EconomicsPanel";
+import { GovernancePanel } from "./components/GovernancePanel";
+import { IncidentHistory } from "./components/IncidentHistory";
+import {
+  IntegrationView,
+  type LatestIntegrationSnapshot,
+} from "./components/IntegrationView";
+import { OrdersDashboard } from "./components/OrdersDashboard";
+import { SetupScreen } from "./components/SetupScreen";
+import {
+  createDeliveryEventInFirestore,
+  ensureUserAndAddressDocs,
+  extractFirestoreErrorMessage,
+  getAuthorizedJsonHeaders,
+  maskPiiString,
+  recordConsentDecisionInFirestore,
+  saveProfileAndAddressToFirestore,
+  signInWithGoogle,
+  signOutUser,
+  subscribeToAuth,
+  subscribeUserCollections,
+  updateDeliveryEventInFirestore,
+  updateGovernanceSettingsInFirestore,
+  updateProtectedAddressStateInFirestore,
+} from "./services/firebaseClient";
+import { createSimulatedOrderCandidate } from "./services/deliveryProviders";
+import {
+  checkDelivery,
+  confirmDeliveryDecision,
+  processDeliveryWithAgent,
+  sendPlatformWebhook,
+} from "./services/platformConsentApi";
+
+type WorkspaceTab = "guardian" | "governance" | "integrations" | "economics";
+
+const UI_TAB_STORAGE_KEY = "kaapaan.ui.activeTab";
+
+function loadInitialTabPreference(): WorkspaceTab {
+  try {
+    const saved = window.localStorage.getItem(UI_TAB_STORAGE_KEY);
+    if (saved === "analytics") {
+      return "economics";
+    }
+    if (
+      saved === "guardian" ||
+      saved === "governance" ||
+      saved === "integrations" ||
+      saved === "economics"
+    ) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in restricted frames
+  }
+  return "guardian";
+}
+
+const LIVE_COST_PER_SECOND_USD = 0.032 / 60;
+const TERMINAL_STATUSES = new Set<OrderStatus>([
+  "Verified",
+  "Delivered",
+  "Approved",
+  "Rejected",
+  "Sender Blocked",
+  "Auto-Cancelled",
+]);
+
+function isTerminalStatus(status: OrderStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+function formatDuration(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function currentTimestampLabel(): string {
+  return new Date().toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function parseMaxOrderSequence(orders: DeliveryOrder[]): number {
+  let max = 0;
+  for (const o of orders) {
+    const m = o.id.match(/ORD-(\d+)/i);
+    if (m) {
+      const n = Number(m[1]);
+      if (n >= 4800 && n - 4800 > max) {
+        max = n - 4800;
+      }
+    }
+  }
+  return max;
+}
+
+export default function App() {
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [signingIn, setSigningIn] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [hydratingFirestore, setHydratingFirestore] = useState<boolean>(false);
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(
+    loadInitialTabPreference
+  );
+  const [residentProfile, setResidentProfile] = useState<ResidentProfile>(
+    DEFAULT_RESIDENT_PROFILE
+  );
+  const [hasCompletedSetup, setHasCompletedSetup] = useState<boolean>(false);
+  const [showSetup, setShowSetup] = useState<boolean>(false);
+
+  const [governanceRole, setGovernanceRole] =
+    useState<GovernanceRole>("guardian");
+  const [persistedGovernanceRole, setPersistedGovernanceRole] =
+    useState<GovernanceRole>("guardian");
+  const [emergencyStop, setEmergencyStop] = useState<boolean>(false);
+  const [consentPreferences, setConsentPreferences] =
+    useState<ConsentPreferences>(DEFAULT_CONSENT_PREFERENCES);
+  const [savingGovernance, setSavingGovernance] = useState<boolean>(false);
+
+  const [orders, setOrders] = useState<DeliveryOrder[]>(INITIAL_DELIVERY_ORDERS);
+  const [analyzingRisk, setAnalyzingRisk] = useState<boolean>(false);
+  const [riskError, setRiskError] = useState<string | null>(null);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [incidents, setIncidents] = useState<IncidentEntry[]>([]);
+  const [consentDecisions, setConsentDecisions] = useState<
+    ConsentDecisionRecordEntry[]
+  >([]);
+  const [agentLogs, setAgentLogs] = useState<AgentExecutionLogEntry[]>([]);
+  const [usageMetrics, setUsageMetrics] = useState<UsageMetricEntry[]>([]);
+
+  const [policies, setPolicies] = useState<PolicyRule[]>([]);
+  const [blockedSenders, setBlockedSenders] = useState<string[]>([]);
+  const [addressLock, setAddressLock] = useState<AddressLockState>({
+    locked: false,
+    hours: null,
+    reason: null,
+    lockedAt: null,
+  });
+
+  const [alertToDecisionSec, setAlertToDecisionSec] = useState<number | null>(
+    null
+  );
+  const [lastCallCostUsd, setLastCallCostUsd] = useState<number>(0);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [micNotice, setMicNotice] = useState<string | null>(null);
+  const [integrationSnapshot, setIntegrationSnapshot] =
+    useState<LatestIntegrationSnapshot>({
+      consentRequest: null,
+      consentResponse: null,
+      agentResponse: null,
+      webhookRequest: null,
+      webhookResponse: null,
+      consentTimestamp: null,
+      webhookTimestamp: null,
+    });
+
+  const firebaseUidRef = useRef<string | null>(null);
+  const ordersRef = useRef(orders);
+  const residentProfileRef = useRef(residentProfile);
+  const policiesRef = useRef(policies);
+  const blockedSendersRef = useRef(blockedSenders);
+  const addressLockRef = useRef(addressLock);
+  const governanceRoleRef = useRef(governanceRole);
+  const emergencyStopRef = useRef(emergencyStop);
+  const consentPrefsRef = useRef(consentPreferences);
+  const activeOrderRef = useRef<DeliveryOrder | null>(null);
+  const orderSeqRef = useRef<number>(0);
+  const alertStartedAtRef = useRef<number | null>(null);
+  const processedTimeoutIdsRef = useRef<Set<string>>(new Set());
+  const sentWebhookOrderIdsRef = useRef<Set<string>>(new Set());
+  const lastConsentPlatformRef = useRef<DeliveryPlatform | null>(null);
+  const callStatusRef = useRef<string>("idle");
+  const hiddenOrderIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    ordersRef.current = orders;
+    const maxSeq = parseMaxOrderSequence(orders);
+    if (maxSeq > orderSeqRef.current) {
+      orderSeqRef.current = maxSeq;
+    }
+  }, [orders]);
+
+  useEffect(() => {
+    residentProfileRef.current = residentProfile;
+  }, [residentProfile]);
+
+  useEffect(() => {
+    policiesRef.current = policies;
+  }, [policies]);
+
+  useEffect(() => {
+    blockedSendersRef.current = blockedSenders;
+  }, [blockedSenders]);
+
+  useEffect(() => {
+    addressLockRef.current = addressLock;
+  }, [addressLock]);
+
+  useEffect(() => {
+    governanceRoleRef.current = governanceRole;
+  }, [governanceRole]);
+
+  useEffect(() => {
+    emergencyStopRef.current = emergencyStop;
+  }, [emergencyStop]);
+
+  useEffect(() => {
+    consentPrefsRef.current = consentPreferences;
+  }, [consentPreferences]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(UI_TAB_STORAGE_KEY, activeTab);
+    } catch {
+      // Ignore storage access errors in restricted frames
+    }
+  }, [activeTab]);
+
+  // Subscribe to Firebase Authentication & Cloud Firestore collections
+  useEffect(() => {
+    let unsubCollections: (() => void) | null = null;
+
+    const unsubAuth = subscribeToAuth(async (user) => {
+      if (unsubCollections) {
+        unsubCollections();
+        unsubCollections = null;
+      }
+
+      setFirebaseUser(user);
+      firebaseUidRef.current = user?.uid ?? null;
+      setAuthLoading(false);
+
+      if (!user) {
+        hiddenOrderIdsRef.current.clear();
+        setOrders([]);
+        setIncidents([]);
+        setConsentDecisions([]);
+        setAgentLogs([]);
+        setUsageMetrics([]);
+        setPolicies([]);
+        setBlockedSenders([]);
+        setPersistedGovernanceRole("guardian");
+        setGovernanceRole("guardian");
+        setShowSetup(false);
+        return;
+      }
+
+      setHydratingFirestore(true);
+      setAuthError(null);
+      setFirestoreError(null);
+      try {
+        const hydrated = await ensureUserAndAddressDocs(user);
+        setResidentProfile(hydrated.profile);
+        setHasCompletedSetup(hydrated.setupCompleted);
+        setShowSetup(!hydrated.setupCompleted);
+        setBlockedSenders(hydrated.blockedSenders);
+        setPolicies(hydrated.policies);
+        setAddressLock(hydrated.addressLock);
+        setPersistedGovernanceRole(hydrated.governanceRole);
+        setGovernanceRole(hydrated.governanceRole);
+        setEmergencyStop(hydrated.emergencyStop);
+        setConsentPreferences(hydrated.consentPreferences);
+
+        unsubCollections = subscribeUserCollections(user.uid, {
+          onOrders: (rows) =>
+            setOrders(
+              rows.filter(
+                (r) => !hiddenOrderIdsRef.current.has(r.firestoreId || r.id)
+              )
+            ),
+          onIncidents: (rows) =>
+            setIncidents((prev) => [
+              ...rows,
+              ...prev.filter((p) => p.id.startsWith("local-inc-")),
+            ]),
+          onConsentDecisions: (rows) => setConsentDecisions(rows),
+          onAgentLogs: (rows) => setAgentLogs(rows),
+          onUsageMetrics: (rows) => setUsageMetrics(rows),
+          onUserGovernanceUpdate: (patch) => {
+            setPersistedGovernanceRole(patch.governanceRole);
+            setGovernanceRole(patch.governanceRole);
+            setEmergencyStop(patch.emergencyStop);
+            setConsentPreferences(patch.consentPreferences);
+            setResidentProfile((prev) => ({
+              ...prev,
+              governanceRole: patch.governanceRole,
+              emergencyStop: patch.emergencyStop,
+              consentPreferences: patch.consentPreferences,
+              preferredLanguage:
+                patch.preferredLanguage ?? prev.preferredLanguage,
+              trustedSenders: patch.trustedSenders ?? prev.trustedSenders,
+              trustedStores: patch.trustedStores ?? prev.trustedStores,
+              rules: patch.rules ?? prev.rules,
+              address: patch.address ?? prev.address,
+            }));
+          },
+          onAddressStateUpdate: (patch) => {
+            setBlockedSenders(patch.blockedSenders);
+            setPolicies(patch.policies);
+            setAddressLock(patch.addressLock);
+          },
+        });
+      } catch (err) {
+        console.error("Failed to initialize Firestore state:", err);
+        setAuthError(
+          extractFirestoreErrorMessage(
+            err,
+            "Unable to connect to Cloud Firestore."
+          )
+        );
+      } finally {
+        setHydratingFirestore(false);
+      }
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubCollections) {
+        unsubCollections();
+      }
+    };
+  }, []);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Google Sign-In failed.";
+      setAuthError(msg);
+    } finally {
+      setSigningIn(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOutUser();
+    } catch (err) {
+      console.error("Sign-out failed:", err);
+    }
+  }, []);
+
+  const reportFirestoreWriteError = useCallback(
+    (err: unknown, actionLabel: string) => {
+      const msg = extractFirestoreErrorMessage(
+        err,
+        "Could not save changes to Cloud Firestore."
+      );
+      const formatted = `${actionLabel}: ${msg}`;
+      console.error(formatted, err);
+      setFirestoreError(formatted);
+      setRiskError(formatted);
+    },
+    []
+  );
+
+  const appendIncident = useCallback(
+    (entry: Omit<IncidentEntry, "id" | "time">) => {
+      const piiMasked = consentPrefsRef.current.piiMaskingEnabled;
+      const cleanEntry: Omit<IncidentEntry, "id" | "time"> = {
+        ...entry,
+        reason: maskPiiString(entry.reason, piiMasked),
+        evidence: entry.evidence
+          ? maskPiiString(entry.evidence, piiMasked)
+          : undefined,
+      };
+      const timeLabel = currentTimestampLabel();
+      setIncidents((prev) => [
+        {
+          id: `local-inc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time: timeLabel,
+          ...cleanEntry,
+        },
+        ...prev,
+      ]);
+    },
+    []
+  );
+
+  const persistAddressState = useCallback(
+    (nextBlocked: string[], nextPolicies: PolicyRule[], nextLock: AddressLockState) => {
+      const uid = firebaseUidRef.current;
+      if (!uid) return;
+      void updateProtectedAddressStateInFirestore(uid, {
+        blockedSenders: nextBlocked,
+        policies: nextPolicies,
+        addressLock: nextLock,
+      }).catch((e) =>
+        reportFirestoreWriteError(e, "Failed saving protected address changes")
+      );
+    },
+    [reportFirestoreWriteError]
+  );
+
+  const runRiskAnalysis = useCallback(
+    async (
+      targetOrders?: DeliveryOrder[],
+      targetProfile?: ResidentProfile,
+      targetPolicies?: PolicyRule[]
+    ): Promise<DeliveryOrder[] | null> => {
+      const sourceOrders = targetOrders ?? ordersRef.current;
+      const mutableOrders = sourceOrders.filter(
+        (o) => !isTerminalStatus(o.status)
+      );
+      const profileToUse = targetProfile ?? residentProfileRef.current;
+      const policiesToUse = targetPolicies ?? policiesRef.current;
+
+      if (mutableOrders.length === 0) {
+        setAnalyzingRisk(false);
+        setRiskError(null);
+        return sourceOrders;
+      }
+
+      setAnalyzingRisk(true);
+      setRiskError(null);
+      try {
+        const headers = await getAuthorizedJsonHeaders();
+        const response = await fetch("/api/analyze-risk", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            orders: mutableOrders,
+            residentProfile: profileToUse,
+            policies: policiesToUse,
+            blockedSenders: blockedSendersRef.current,
+          }),
+        });
+        const data = (await response.json()) as {
+          assessments?: Array<{
+            id: string;
+            riskLevel: RiskLevel;
+            reason: string;
+          }>;
+          usage?: {
+            modelName: string;
+            promptTokens: number;
+            outputTokens: number;
+            latencyMs: number;
+          };
+          error?: string;
+        };
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        const byId = new Map(
+          (data.assessments ?? []).map((item) => [item.id, item])
+        );
+
+        const uid = firebaseUidRef.current;
+        for (const order of mutableOrders) {
+          const match = byId.get(order.id);
+          if (match && uid && order.firestoreId) {
+            void updateDeliveryEventInFirestore(order, {
+              riskLevel: match.riskLevel,
+              riskReason: match.reason,
+            }).catch((e) =>
+              reportFirestoreWriteError(e, `Failed updating risk for ${order.id}`)
+            );
+          }
+        }
+
+        const applyAssessments = (list: DeliveryOrder[]) =>
+          list.map((order) => {
+            if (isTerminalStatus(order.status)) return order;
+            const match = byId.get(order.id);
+            if (!match) return order;
+            return {
+              ...order,
+              riskLevel: match.riskLevel,
+              riskReason: match.reason,
+            };
+          });
+
+        setOrders((prev) => applyAssessments(prev));
+        return applyAssessments(sourceOrders);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Failed to score order risks.";
+        setRiskError(msg);
+        return null;
+      } finally {
+        setAnalyzingRisk(false);
+      }
+    },
+    []
+  );
+
+  const recordDecisionTiming = useCallback(() => {
+    if (alertStartedAtRef.current !== null) {
+      const elapsed = Math.max(
+        0.5,
+        (performance.now() - alertStartedAtRef.current) / 1000
+      );
+      setAlertToDecisionSec(Number(elapsed.toFixed(1)));
+      alertStartedAtRef.current = null;
+    }
+  }, []);
+
+  const buildOrderEvidence = useCallback(
+    (order: DeliveryOrder | undefined): string | undefined => {
+      if (!order) return undefined;
+      return `${order.platform} · ${order.store} · ${order.sender} · ₹${order.amount} ${order.paymentType} · ${order.time}`;
+    },
+    []
+  );
+
+  const dispatchPlatformWebhook = useCallback(
+    async (orderId: string, residentDecision: ResidentWebhookDecision) => {
+      const cleanId = orderId.trim();
+      if (!cleanId) return;
+
+      const payload = {
+        order_id: cleanId,
+        resident_decision: residentDecision,
+      };
+      const optimisticStatus: "released" | "cancelled" =
+        residentDecision === "approve" ? "released" : "cancelled";
+
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === cleanId ? { ...o, platformStatus: optimisticStatus } : o
+        )
+      );
+      setIntegrationSnapshot((prev) => ({
+        ...prev,
+        webhookRequest: payload,
+        webhookResponse: null,
+        webhookTimestamp: currentTimestampLabel(),
+      }));
+
+      try {
+        const ack = await sendPlatformWebhook(payload);
+        setOrders((prev) =>
+          prev.map((o) =>
+            o.id === cleanId
+              ? { ...o, platformStatus: ack.platform_status }
+              : o
+          )
+        );
+        setIntegrationSnapshot((prev) => ({
+          ...prev,
+          webhookRequest: payload,
+          webhookResponse: ack,
+        }));
+      } catch (err) {
+        console.warn("Platform webhook notification failed:", err);
+      }
+    },
+    []
+  );
+
+  const handleConfirmOrderDecision = useCallback(
+    async (
+      order: DeliveryOrder,
+      decision: "approve" | "reject",
+      channel: "voice" | "human_review" = "human_review",
+      reasonNote?: string
+    ) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError(
+          "Auditor role is read-only. Switch to Owner or Guardian in Governance to confirm deliveries."
+        );
+        return;
+      }
+      if (emergencyStopRef.current) {
+        setRiskError(
+          "Emergency Stop is active. Disable Emergency Stop in Governance to resume delivery confirmations."
+        );
+        return;
+      }
+      if (isTerminalStatus(order.status)) return;
+
+      const uid = firebaseUidRef.current;
+      setSavingGovernance(true);
+      try {
+        const agentRes = await confirmDeliveryDecision({
+          deliveryEvent: order,
+          residentProfile: residentProfileRef.current,
+          policies: policiesRef.current,
+          blockedSenders: blockedSendersRef.current,
+          addressLock: addressLockRef.current,
+          recentOrders: ordersRef.current,
+          governance: {
+            role: governanceRoleRef.current,
+            emergencyStop: emergencyStopRef.current,
+            consentPreferences: consentPrefsRef.current,
+          },
+          explicitConfirmation: {
+            confirmed: true,
+            decision,
+            channel,
+            note: reasonNote,
+          },
+        });
+
+        setIntegrationSnapshot((prev) => ({
+          ...prev,
+          agentResponse: agentRes,
+        }));
+
+        const nextStatus: OrderStatus =
+          decision === "approve" ? "Approved" : "Rejected";
+        const nextPlatformStatus =
+          decision === "approve" ? "released" : "cancelled";
+
+        recordDecisionTiming();
+        sentWebhookOrderIdsRef.current.add(order.id);
+
+        setOrders((prev) =>
+          prev.map((o) =>
+            o.id === order.id
+              ? {
+                  ...o,
+                  status: nextStatus,
+                  platformStatus: nextPlatformStatus,
+                  confirmationState: "confirmed",
+                  holdExpiresAt: null,
+                }
+              : o
+          )
+        );
+
+        if (uid && order.firestoreId) {
+          await updateDeliveryEventInFirestore(order, {
+            status: nextStatus,
+            platformStatus: nextPlatformStatus,
+            confirmationState: "confirmed",
+            holdExpiresAt: 0,
+          });
+          await recordConsentDecisionInFirestore(uid, {
+            deliveryEventId: order.firestoreId,
+            orderId: order.id,
+            decision,
+            channel,
+            explicitConfirmation: true,
+            reason:
+              reasonNote ??
+              `Explicit ${decision} confirmation via ${channel === "voice" ? "Gemini Live Voice" : "Governance Queue"}`,
+            platformConfirmed: false,
+            providerMode: order.providerMode ?? "simulated",
+          });
+        }
+
+        void dispatchPlatformWebhook(order.id, decision);
+        appendIncident({
+          orderId: order.id,
+          platform: order.platform,
+          action: decision === "approve" ? "Order Approved" : "Order Rejected",
+          reason:
+            reasonNote ??
+            `Explicitly confirmed (${channel === "voice" ? "voice" : "human review"}) · ${agentRes.notice}`,
+          evidence: buildOrderEvidence(order),
+        });
+      } catch (err) {
+        reportFirestoreWriteError(
+          err,
+          `Failed saving ${decision} confirmation for ${order.id}`
+        );
+      } finally {
+        setSavingGovernance(false);
+      }
+    },
+    [
+      appendIncident,
+      buildOrderEvidence,
+      dispatchPlatformWebhook,
+      recordDecisionTiming,
+      reportFirestoreWriteError,
+    ]
+  );
+
+  const handleToolCall = useCallback(
+    (call: LiveToolCall) => {
+      if (governanceRoleRef.current === "auditor" || emergencyStopRef.current) {
+        appendIncident({
+          orderId: String(call.args.orderId ?? "System"),
+          platform: "System",
+          action: "Voice Tool Blocked",
+          reason: emergencyStopRef.current
+            ? "Emergency Stop is active — voice action held."
+            : "Auditor role is read-only — voice mutation blocked.",
+        });
+        return;
+      }
+
+      const uid = firebaseUidRef.current;
+      const args = call.args;
+      const findOrder = (orderQuery: string, fallbackToActive = true) => {
+        const q = orderQuery.trim().toLowerCase();
+        const normalizedQ = q.replace(/[^a-z0-9]/g, "");
+        if (q) {
+          const exact = ordersRef.current.find(
+            (o) =>
+              o.id.toLowerCase() === q ||
+              o.id.toLowerCase().replace(/[^a-z0-9]/g, "") === normalizedQ
+          );
+          if (exact) return exact;
+          const fuzzy = ordersRef.current.find(
+            (o) =>
+              q.includes(o.id.toLowerCase()) ||
+              (normalizedQ.length >= 4 &&
+                normalizedQ.includes(
+                  o.id.toLowerCase().replace(/[^a-z0-9]/g, "")
+                )) ||
+              (q.includes(o.platform.toLowerCase()) &&
+                (q.includes(o.item.toLowerCase()) ||
+                  o.item.toLowerCase().includes(q))) ||
+              o.item.toLowerCase().includes(q)
+          );
+          if (fuzzy) return fuzzy;
+        }
+        if (fallbackToActive && activeOrderRef.current) {
+          return (
+            ordersRef.current.find(
+              (o) => o.id === activeOrderRef.current?.id
+            ) ?? activeOrderRef.current
+          );
+        }
+        return undefined;
+      };
+
+      switch (call.name) {
+        case "approve_order": {
+          const orderRef = String(args.orderId ?? "").trim();
+          const reason = String(
+            args.reason ?? "Explicitly approved by resident by voice"
+          );
+          const matched = findOrder(orderRef);
+          if (matched && !isTerminalStatus(matched.status)) {
+            void handleConfirmOrderDecision(matched, "approve", "voice", reason);
+          } else if (orderRef) {
+            recordDecisionTiming();
+            void dispatchPlatformWebhook(orderRef, "approve");
+            appendIncident({
+              orderId: orderRef,
+              platform: matched?.platform ?? "System",
+              action: "Order Approved",
+              reason,
+              evidence: buildOrderEvidence(matched),
+            });
+          }
+          break;
+        }
+        case "reject_order": {
+          const orderRef = String(args.orderId ?? "").trim();
+          const reason = String(
+            args.reason ?? "Explicitly rejected by resident by voice"
+          );
+          const matched = findOrder(orderRef);
+          if (matched && !isTerminalStatus(matched.status)) {
+            void handleConfirmOrderDecision(matched, "reject", "voice", reason);
+          } else if (orderRef) {
+            recordDecisionTiming();
+            void dispatchPlatformWebhook(orderRef, "reject");
+            appendIncident({
+              orderId: orderRef,
+              platform: matched?.platform ?? "System",
+              action: "Order Rejected",
+              reason,
+              evidence:
+                buildOrderEvidence(matched) ??
+                `Unwanted delivery report: ${orderRef}`,
+            });
+          }
+          break;
+        }
+        case "block_sender": {
+          const sender = String(args.sender ?? "Unknown sender").trim();
+          const orderRef = String(args.orderId ?? "").trim();
+          const reason = String(args.reason ?? "Sender blocked by resident");
+          const matched =
+            findOrder(orderRef) ??
+            ordersRef.current.find(
+              (o) => o.sender.toLowerCase() === sender.toLowerCase()
+            );
+          recordDecisionTiming();
+          const nextBlocked = blockedSendersRef.current.includes(sender)
+            ? blockedSendersRef.current
+            : [...blockedSendersRef.current, sender];
+          setBlockedSenders(nextBlocked);
+          persistAddressState(
+            nextBlocked,
+            policiesRef.current,
+            addressLockRef.current
+          );
+
+          if (matched && !isTerminalStatus(matched.status)) {
+            setOrders((prev) =>
+              prev.map((o) =>
+                o.id === matched.id
+                  ? {
+                      ...o,
+                      status: "Sender Blocked",
+                      platformStatus: "cancelled",
+                      confirmationState: "confirmed",
+                      holdExpiresAt: null,
+                    }
+                  : o
+              )
+            );
+            if (uid && matched.firestoreId) {
+              void updateDeliveryEventInFirestore(matched, {
+                status: "Sender Blocked",
+                platformStatus: "cancelled",
+                confirmationState: "confirmed",
+                holdExpiresAt: 0,
+              })
+                .then(() =>
+                  recordConsentDecisionInFirestore(uid, {
+                    deliveryEventId: matched.firestoreId!,
+                    orderId: matched.id,
+                    decision: "block",
+                    channel: "voice",
+                    explicitConfirmation: true,
+                    reason,
+                    platformConfirmed: false,
+                    providerMode: matched.providerMode ?? "simulated",
+                  })
+                )
+                .catch((e) =>
+                  reportFirestoreWriteError(
+                    e,
+                    `Failed saving sender block for ${matched.id}`
+                  )
+                );
+            }
+            if (!sentWebhookOrderIdsRef.current.has(matched.id)) {
+              sentWebhookOrderIdsRef.current.add(matched.id);
+              void dispatchPlatformWebhook(matched.id, "reject");
+            }
+          }
+          appendIncident({
+            orderId: matched?.id ?? (orderRef || sender),
+            platform: matched?.platform ?? "System",
+            action: "Sender Blocked",
+            reason,
+            evidence:
+              buildOrderEvidence(matched) ?? `Blocked sender: ${sender}`,
+          });
+          break;
+        }
+        case "set_policy": {
+          const rule = String(args.rule ?? "").trim();
+          const reason = String(args.reason ?? "Voice policy configured");
+          if (rule) {
+            recordDecisionTiming();
+            const nextPolicies: PolicyRule[] = [
+              {
+                id: `pol-${Date.now()}`,
+                rule,
+                createdAt: currentTimestampLabel(),
+              },
+              ...policiesRef.current,
+            ];
+            setPolicies(nextPolicies);
+            persistAddressState(
+              blockedSendersRef.current,
+              nextPolicies,
+              addressLockRef.current
+            );
+
+            if (/cod/i.test(rule) && /reject|block|deny/i.test(rule)) {
+              const affectedCodOrders = ordersRef.current.filter(
+                (o) =>
+                  o.paymentType === "COD" &&
+                  !isTerminalStatus(o.status)
+              );
+              for (const affected of affectedCodOrders) {
+                void handleConfirmOrderDecision(
+                  affected,
+                  "reject",
+                  "voice",
+                  `Voice policy applied: ${rule}`
+                );
+              }
+            }
+            appendIncident({
+              orderId: "Policy",
+              platform: "System",
+              action: "Policy Set",
+              reason: `${rule} — ${reason}`,
+              evidence: `Rule persisted for ${residentProfileRef.current.address}`,
+            });
+          }
+          break;
+        }
+        case "lock_address": {
+          const hoursRaw = Number(args.hours);
+          const hours =
+            Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : 24;
+          const reason = String(
+            args.reason ?? "Address locked by resident by voice"
+          );
+          recordDecisionTiming();
+          const nextLock: AddressLockState = {
+            locked: true,
+            hours,
+            reason,
+            lockedAt: currentTimestampLabel(),
+          };
+          setAddressLock(nextLock);
+          persistAddressState(
+            blockedSendersRef.current,
+            policiesRef.current,
+            nextLock
+          );
+          appendIncident({
+            orderId: "Address",
+            platform: "System",
+            action: `Address Locked (${hours}h)`,
+            reason,
+            evidence: residentProfileRef.current.address,
+          });
+          break;
+        }
+        case "alert_contact": {
+          const orderRef =
+            String(args.orderId ?? "General").trim() || "General";
+          const message = String(
+            args.message ?? "Suspicious delivery flagged at home address."
+          );
+          const reason = String(
+            args.reason ?? "Resident requested emergency contact alert"
+          );
+          const matched = findOrder(orderRef);
+          const contact = `${residentProfileRef.current.emergencyContactName} (${residentProfileRef.current.emergencyContactPhone})`;
+          appendIncident({
+            orderId: matched?.id ?? orderRef,
+            platform: matched?.platform ?? "System",
+            action: "Emergency Contact Alerted",
+            reason: `${reason} — "${message}"`,
+            evidence: `Simulated SMS/alert sent to ${contact}`,
+          });
+          break;
+        }
+        case "log_incident": {
+          const orderRef =
+            String(args.orderId ?? "Unreported").trim() || "Unreported";
+          const action = String(args.action ?? "Incident Logged");
+          const reason = String(args.reason ?? "Logged during guardian call");
+          const matched = findOrder(orderRef);
+          appendIncident({
+            orderId: matched?.id ?? orderRef,
+            platform: matched?.platform ?? "System",
+            action,
+            reason,
+            evidence: buildOrderEvidence(matched),
+          });
+          break;
+        }
+      }
+    },
+    [
+      appendIncident,
+      buildOrderEvidence,
+      dispatchPlatformWebhook,
+      handleConfirmOrderDecision,
+      persistAddressState,
+      recordDecisionTiming,
+      reportFirestoreWriteError,
+    ]
+  );
+
+  const handleVoiceCallEnded = useCallback((_summary: CallUsageSummary) => {
+    // Voice call telemetry is read-only from Firestore usageMetrics / agentExecutionLogs.
+  }, []);
+
+  const {
+    status,
+    error,
+    isMuted,
+    agentSpeaking,
+    audioOutputBlocked,
+    userLevel,
+    agentLevel,
+    elapsedSeconds,
+    responseLatencyMs,
+    activeOrder,
+    transcript,
+    bargeInCount,
+    bargeInEvents,
+    detectedLanguage,
+    voiceInputSeconds,
+    voiceOutputSeconds,
+    startCall,
+    endCall,
+    toggleMute,
+    enableSpeakerAudio,
+  } = useLiveCall({
+    onToolCall: handleToolCall,
+    onCallEnded: handleVoiceCallEnded,
+  });
+
+  useEffect(() => {
+    callStatusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    activeOrderRef.current = activeOrder;
+  }, [activeOrder]);
+
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [transcript]);
+
+  useEffect(() => {
+    if (status === "active") {
+      setLastCallCostUsd(elapsedSeconds * LIVE_COST_PER_SECOND_USD);
+    }
+  }, [elapsedSeconds, status]);
+
+  // Auto-cancel countdown timer for orders marked "Held, waiting for resident"
+  const hasHeldOrders = useMemo(
+    () =>
+      orders.some(
+        (o) =>
+          o.status === "Held, waiting for resident" && o.holdExpiresAt != null
+      ),
+    [orders]
+  );
+
+  useEffect(() => {
+    if (!hasHeldOrders) return;
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+
+      if (
+        !residentProfileRef.current.rules.autoCancelOnTimeout ||
+        emergencyStopRef.current
+      ) {
+        return;
+      }
+
+      const expiredOrders = ordersRef.current.filter(
+        (o) =>
+          o.status === "Held, waiting for resident" &&
+          o.holdExpiresAt != null &&
+          now >= o.holdExpiresAt &&
+          !processedTimeoutIdsRef.current.has(o.id)
+      );
+
+      if (expiredOrders.length === 0) return;
+
+      for (const expired of expiredOrders) {
+        processedTimeoutIdsRef.current.add(expired.id);
+      }
+
+      const expiredSet = new Set(expiredOrders.map((o) => o.id));
+      setOrders((prev) =>
+        prev.map((o) =>
+          expiredSet.has(o.id)
+            ? {
+                ...o,
+                status: "Auto-Cancelled",
+                platformStatus: "cancelled",
+                confirmationState: "confirmed",
+                holdExpiresAt: null,
+              }
+            : o
+        )
+      );
+
+      const uid = firebaseUidRef.current;
+      for (const expired of expiredOrders) {
+        if (uid && expired.firestoreId) {
+          void updateDeliveryEventInFirestore(expired, {
+            status: "Auto-Cancelled",
+            platformStatus: "cancelled",
+            confirmationState: "confirmed",
+            holdExpiresAt: 0,
+          })
+            .then(() =>
+              recordConsentDecisionInFirestore(uid, {
+                deliveryEventId: expired.firestoreId!,
+                orderId: expired.id,
+                decision: "timeout",
+                channel: "timeout",
+                explicitConfirmation: false,
+                reason: "Auto-cancelled after resident countdown expired",
+                platformConfirmed: false,
+                providerMode: expired.providerMode ?? "simulated",
+              })
+            )
+            .catch((e) =>
+              reportFirestoreWriteError(
+                e,
+                `Failed recording auto-cancel for ${expired.id}`
+              )
+            );
+        }
+        if (!sentWebhookOrderIdsRef.current.has(expired.id)) {
+          sentWebhookOrderIdsRef.current.add(expired.id);
+          void dispatchPlatformWebhook(expired.id, "timeout");
+        }
+        appendIncident({
+          orderId: expired.id,
+          platform: expired.platform,
+          action: "Auto-Cancelled",
+          reason: "auto-cancelled, no response",
+          evidence: buildOrderEvidence(expired),
+        });
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    appendIncident,
+    buildOrderEvidence,
+    dispatchPlatformWebhook,
+    hasHeldOrders,
+    reportFirestoreWriteError,
+  ]);
+
+  const handleManualStartCall = useCallback(() => {
+    setMicNotice(null);
+    if (emergencyStopRef.current) {
+      setMicNotice(
+        "Emergency Stop is active. Resume agent operations in Governance to place Live Voice calls."
+      );
+      return;
+    }
+    alertStartedAtRef.current = performance.now();
+    void startCall({
+      focusedOrder: null,
+      orders,
+      policies,
+      addressLock,
+      residentProfile,
+    });
+  }, [addressLock, orders, policies, residentProfile, startCall]);
+
+  const handleReportUnwantedCall = useCallback(() => {
+    setMicNotice(null);
+    if (emergencyStopRef.current) {
+      setMicNotice(
+        "Emergency Stop is active. Resume agent operations in Governance before starting a call."
+      );
+      return;
+    }
+    alertStartedAtRef.current = performance.now();
+    void startCall({
+      focusedOrder: null,
+      reportUnwantedMode: true,
+      orders,
+      policies,
+      addressLock,
+      residentProfile,
+    });
+  }, [addressLock, orders, policies, residentProfile, startCall]);
+
+  const handleReviewRiskyOrder = useCallback(
+    (order: DeliveryOrder) => {
+      setMicNotice(null);
+      if (emergencyStopRef.current) {
+        setMicNotice(
+          "Emergency Stop is active. Review or confirm held orders manually in Governance."
+        );
+        return;
+      }
+      alertStartedAtRef.current = performance.now();
+      void startCall({
+        focusedOrder: order,
+        orders,
+        policies,
+        addressLock,
+        residentProfile,
+      });
+    },
+    [addressLock, orders, policies, residentProfile, startCall]
+  );
+
+  const handleSimulateOrder = useCallback(
+    async (platform: DeliveryPlatform) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError(
+          "Auditor role is read-only. Switch to Owner or Guardian role to simulate deliveries."
+        );
+        return;
+      }
+
+      setMicNotice(null);
+      setRiskError(null);
+      const shouldPrewarm =
+        !emergencyStopRef.current &&
+        consentPrefsRef.current.voiceScreeningEnabled &&
+        callStatusRef.current !== "active" &&
+        callStatusRef.current !== "connecting";
+
+      let prewarmErrorMsg: string | null = null;
+      const prewarmPromise: Promise<PrewarmedAudio | null> = shouldPrewarm
+        ? prewarmCallAudio().catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn("Prewarm microphone unavailable:", msg);
+            prewarmErrorMsg = /dismissed/i.test(msg)
+              ? "Microphone permission prompt was dismissed. Allow microphone access in your browser site settings, then click Call me to review order."
+              : "Microphone access was blocked. Allow microphone permission to take the automatic verification call.";
+            return null;
+          })
+        : Promise.resolve(null);
+
+      const seq = ++orderSeqRef.current;
+      const orderId = `ORD-${4800 + seq}`;
+      const { orderDraft, consentRequest } = createSimulatedOrderCandidate(
+        platform,
+        orderId,
+        residentProfileRef.current.address
+      );
+
+      setAnalyzingRisk(true);
+      lastConsentPlatformRef.current = platform;
+      setIntegrationSnapshot((prev) => ({
+        ...prev,
+        consentRequest,
+        consentResponse: null,
+        consentTimestamp: currentTimestampLabel(),
+      }));
+
+      try {
+        const candidateEvent: DeliveryOrder = {
+          ...orderDraft,
+          status: "Pending Review",
+          platformStatus: "held",
+          consentDecision: "hold",
+          riskLevel: "High",
+          riskReason: "Evaluating via Kaapaan AI agent...",
+        };
+
+        const [consentResult, agentResult, prewarmed] = await Promise.all([
+          checkDelivery(consentRequest as ConsentCheckRequest, {
+            residentProfile: residentProfileRef.current,
+            policies: policiesRef.current,
+            blockedSenders: blockedSendersRef.current,
+            addressLock: addressLockRef.current,
+            recentOrders: ordersRef.current,
+          }),
+          processDeliveryWithAgent({
+            deliveryEvent: candidateEvent,
+            residentProfile: residentProfileRef.current,
+            policies: policiesRef.current,
+            blockedSenders: blockedSendersRef.current,
+            addressLock: addressLockRef.current,
+            recentOrders: ordersRef.current,
+            governance: {
+              role: governanceRoleRef.current,
+              emergencyStop: emergencyStopRef.current,
+              consentPreferences: consentPrefsRef.current,
+            },
+          }),
+          prewarmPromise,
+        ]);
+
+        lastConsentPlatformRef.current = null;
+        setIntegrationSnapshot((prev) => ({
+          ...prev,
+          consentRequest,
+          consentResponse: consentResult,
+          agentResponse: agentResult,
+          consentTimestamp: currentTimestampLabel(),
+        }));
+
+        const createdAt = Date.now();
+        setNowMs(createdAt);
+
+        const isHeld = agentResult.finalDecision === "hold";
+        const isBlocked = agentResult.finalDecision === "block";
+
+        if (isHeld) {
+          alertStartedAtRef.current = performance.now();
+        }
+
+        const holdExpiresAt =
+          isHeld &&
+          residentProfileRef.current.rules.autoCancelOnTimeout &&
+          !emergencyStopRef.current
+            ? createdAt +
+              residentProfileRef.current.rules.demoTimerSeconds * 1000
+            : null;
+
+        const createdOrder: DeliveryOrder = {
+          ...orderDraft,
+          status: agentResult.orderStatus,
+          platformStatus: agentResult.platformStatus,
+          consentDecision: agentResult.finalDecision,
+          riskLevel: agentResult.riskLevel,
+          riskReason: agentResult.riskReason || consentResult.reason,
+          confirmationState: agentResult.confirmationState,
+          holdExpiresAt,
+        };
+
+        const uid = firebaseUidRef.current;
+        let persistedOrder: DeliveryOrder = createdOrder;
+        if (uid) {
+          // Ensure deliveryEvents doc exists with a unique user-scoped ID BEFORE creating consentDecisions or scheduling timers
+          const savedEventId = await createDeliveryEventInFirestore(
+            uid,
+            createdOrder
+          );
+          persistedOrder = {
+            ...createdOrder,
+            firestoreId: savedEventId,
+          };
+        }
+
+        const nextOrders = [
+          persistedOrder,
+          ...ordersRef.current.filter(
+            (o) =>
+              o.id !== persistedOrder.id &&
+              (!persistedOrder.firestoreId ||
+                o.firestoreId !== persistedOrder.firestoreId)
+          ),
+        ];
+        ordersRef.current = nextOrders;
+        setOrders((prev) =>
+          prev.some(
+            (o) =>
+              o.id === persistedOrder.id ||
+              (persistedOrder.firestoreId !== undefined &&
+                o.firestoreId === persistedOrder.firestoreId)
+          )
+            ? prev.map((o) =>
+                o.id === persistedOrder.id ||
+                (persistedOrder.firestoreId !== undefined &&
+                  o.firestoreId === persistedOrder.firestoreId)
+                  ? persistedOrder
+                  : o
+              )
+            : [persistedOrder, ...prev]
+        );
+
+        if (uid && persistedOrder.firestoreId) {
+          await recordConsentDecisionInFirestore(uid, {
+            deliveryEventId: persistedOrder.firestoreId,
+            orderId: persistedOrder.id,
+            decision: isBlocked
+              ? "block"
+              : isHeld
+                ? "hold"
+                : "approve",
+            channel: "auto_policy",
+            explicitConfirmation: false,
+            reason: persistedOrder.riskReason ?? consentResult.reason,
+            platformConfirmed: false,
+            providerMode: persistedOrder.providerMode ?? "simulated",
+          });
+        }
+
+        if (isBlocked) {
+          appendIncident({
+            orderId: persistedOrder.id,
+            platform: persistedOrder.platform,
+            action: "Blocked by Policy/Agent",
+            reason: persistedOrder.riskReason ?? consentResult.reason,
+            evidence: buildOrderEvidence(persistedOrder),
+          });
+        }
+
+        if (
+          isHeld &&
+          !emergencyStopRef.current &&
+          consentPrefsRef.current.voiceScreeningEnabled &&
+          callStatusRef.current !== "active" &&
+          callStatusRef.current !== "connecting"
+        ) {
+          if (prewarmed) {
+            void startCall({
+              focusedOrder: persistedOrder,
+              orders: nextOrders,
+              policies: policiesRef.current,
+              addressLock: addressLockRef.current,
+              residentProfile: residentProfileRef.current,
+              prewarmed,
+            });
+          } else {
+            setMicNotice(
+              prewarmErrorMsg ??
+                `Order ${persistedOrder.id} held for explicit consent. Allow microphone access or confirm in Governance.`
+            );
+          }
+        } else if (prewarmed) {
+          releasePrewarmedAudio(prewarmed);
+        }
+      } catch (err) {
+        const prewarmed = await prewarmPromise.catch(() => null);
+        if (prewarmed) {
+          releasePrewarmedAudio(prewarmed);
+        }
+        const msg = extractFirestoreErrorMessage(
+          err,
+          "Consent-check & agent workflow failed."
+        );
+        setFirestoreError(msg);
+        setRiskError(msg);
+      } finally {
+        setAnalyzingRisk(false);
+      }
+    },
+    [appendIncident, buildOrderEvidence, startCall]
+  );
+
+  const handleClearOrders = useCallback(() => {
+    if (governanceRoleRef.current === "auditor") {
+      setRiskError("Auditor role is read-only.");
+      return;
+    }
+    for (const o of ordersRef.current) {
+      hiddenOrderIdsRef.current.add(o.firestoreId || o.id);
+    }
+    processedTimeoutIdsRef.current.clear();
+    sentWebhookOrderIdsRef.current.clear();
+    ordersRef.current = [];
+    setOrders([]);
+    setRiskError(null);
+    setMicNotice(null);
+  }, []);
+
+  const handleSaveSetup = useCallback(
+    async (nextProfile: ResidentProfile) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError("Auditor role cannot edit protection setup.");
+        setShowSetup(false);
+        return;
+      }
+      const hydratedProfile: ResidentProfile = {
+        ...nextProfile,
+        governanceRole: governanceRoleRef.current,
+        emergencyStop: emergencyStopRef.current,
+        consentPreferences: consentPrefsRef.current,
+      };
+      setResidentProfile(hydratedProfile);
+      setHasCompletedSetup(true);
+      setShowSetup(false);
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        try {
+          await saveProfileAndAddressToFirestore(
+            uid,
+            hydratedProfile,
+            true,
+            blockedSendersRef.current,
+            policiesRef.current,
+            addressLockRef.current
+          );
+        } catch (err) {
+          reportFirestoreWriteError(err, "Unable to save setup to Cloud Firestore");
+        }
+      }
+      void runRiskAnalysis(
+        ordersRef.current,
+        hydratedProfile,
+        policiesRef.current
+      );
+    },
+    [reportFirestoreWriteError, runRiskAnalysis]
+  );
+
+  const handleRemovePolicy = useCallback(
+    (id: string) => {
+      if (governanceRoleRef.current === "auditor") return;
+      const next = policiesRef.current.filter((p) => p.id !== id);
+      setPolicies(next);
+      persistAddressState(
+        blockedSendersRef.current,
+        next,
+        addressLockRef.current
+      );
+    },
+    [persistAddressState]
+  );
+
+  const handleToggleEmergencyLock = useCallback(() => {
+    if (governanceRoleRef.current === "auditor") {
+      setRiskError("Auditor role cannot toggle address locks.");
+      return;
+    }
+    const nextLock: AddressLockState = addressLock.locked
+      ? {
+          locked: false,
+          hours: null,
+          reason: null,
+          lockedAt: null,
+        }
+      : {
+          locked: true,
+          hours: 24,
+          reason: "Emergency manual address lock",
+          lockedAt: currentTimestampLabel(),
+        };
+    setAddressLock(nextLock);
+    persistAddressState(
+      blockedSendersRef.current,
+      policiesRef.current,
+      nextLock
+    );
+    appendIncident({
+      orderId: "Address",
+      platform: "System",
+      action: addressLock.locked ? "Address Unlocked" : "Address Locked (24h)",
+      reason: addressLock.locked
+        ? "Resident restored protected delivery screening"
+        : "Emergency Lock my address button triggered",
+      evidence: residentProfile.address,
+    });
+  }, [
+    addressLock.locked,
+    appendIncident,
+    persistAddressState,
+    residentProfile.address,
+  ]);
+
+  const handleChangeGovernanceRole = useCallback(
+    async (nextRole: GovernanceRole) => {
+      if (nextRole === "owner" && persistedGovernanceRole !== "owner") {
+        setRiskError(
+          "Privileged Owner role can only be assigned by trusted backend logic. Using Guardian permissions (or switch to Auditor read-only preview)."
+        );
+        return;
+      }
+      setRiskError(null);
+      setGovernanceRole(nextRole);
+      appendIncident({
+        orderId: "Governance",
+        platform: "System",
+        action: `View switched to ${nextRole}`,
+        reason: `Operator switched active session view to ${nextRole}.`,
+      });
+    },
+    [appendIncident, persistedGovernanceRole]
+  );
+
+  const handleToggleEmergencyStop = useCallback(async () => {
+    if (governanceRoleRef.current === "auditor") return;
+    const uid = firebaseUidRef.current;
+    const nextStop = !emergencyStopRef.current;
+    setEmergencyStop(nextStop);
+    if (nextStop && callStatusRef.current === "active") {
+      endCall();
+    }
+    if (!uid) return;
+    setSavingGovernance(true);
+    try {
+      await updateGovernanceSettingsInFirestore(uid, {
+        emergencyStop: nextStop,
+        consentPreferences: consentPrefsRef.current,
+      });
+      appendIncident({
+        orderId: "Governance",
+        platform: "System",
+        action: nextStop ? "Emergency Stop Enabled" : "Emergency Stop Cleared",
+        reason: nextStop
+          ? "Autonomous Gemini actions and simulated webhooks paused."
+          : "Autonomous delivery screening resumed.",
+      });
+    } catch (err) {
+      setEmergencyStop(!nextStop);
+      reportFirestoreWriteError(err, "Failed saving Emergency Stop setting");
+    } finally {
+      setSavingGovernance(false);
+    }
+  }, [appendIncident, endCall, reportFirestoreWriteError]);
+
+  const handleUpdateConsentPreferences = useCallback(
+    async (nextPrefs: ConsentPreferences) => {
+      if (governanceRoleRef.current === "auditor") return;
+      const uid = firebaseUidRef.current;
+      const previousPrefs = consentPrefsRef.current;
+      setConsentPreferences(nextPrefs);
+      if (!uid) return;
+      setSavingGovernance(true);
+      try {
+        await updateGovernanceSettingsInFirestore(uid, {
+          emergencyStop: emergencyStopRef.current,
+          consentPreferences: nextPrefs,
+        });
+      } catch (err) {
+        setConsentPreferences(previousPrefs);
+        reportFirestoreWriteError(err, "Failed saving consent preferences");
+      } finally {
+        setSavingGovernance(false);
+      }
+    },
+    [reportFirestoreWriteError]
+  );
+
+  const pendingConfirmationOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.status === "Held, waiting for resident" ||
+          o.status === "Pending Review"
+      ),
+    [orders]
+  );
+
+  const blockedCount = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.status === "Rejected" ||
+          o.status === "Sender Blocked" ||
+          o.status === "Auto-Cancelled"
+      ).length,
+    [orders]
+  );
+
+  const suspiciousTotal = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.riskLevel === "High" ||
+          o.status === "Rejected" ||
+          o.status === "Sender Blocked" ||
+          o.status === "Auto-Cancelled"
+      ).length,
+    [orders]
+  );
+
+  if (authLoading || !firebaseUser) {
+    return (
+      <AuthGate
+        loading={authLoading}
+        signingIn={signingIn}
+        error={authError}
+        onSignIn={() => void handleGoogleSignIn()}
+      />
+    );
+  }
+
+  if (hydratingFirestore) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F6F7F9] text-slate-700 text-sm">
+        <div className="bg-white border border-slate-200 rounded-2xl shadow-sm px-6 py-5 flex items-center gap-3">
+          <ShieldCheck
+            className="w-5 h-5 text-[#0D6E52] animate-pulse"
+            aria-hidden="true"
+          />
+          <span>Loading your protected household data from Cloud Firestore...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (showSetup) {
+    return (
+      <SetupScreen
+        initialProfile={residentProfile}
+        isEditing={hasCompletedSetup}
+        onComplete={(profile) => void handleSaveSetup(profile)}
+        onCancel={hasCompletedSetup ? () => setShowSetup(false) : undefined}
+      />
+    );
+  }
+
+  const isCallActive = status === "active";
+  const isConnecting = status === "connecting";
+  const canMutate = governanceRole !== "auditor";
+
+  const activeEnergy = isCallActive
+    ? Math.max(agentSpeaking ? agentLevel : 0, isMuted ? 0 : userLevel)
+    : 0;
+
+  const outerScale = 1 + activeEnergy * 0.24;
+  const middleScale = 1 + activeEnergy * 0.14;
+
+  const statusText = (() => {
+    if (isConnecting) return "Connecting to guardian";
+    if (isCallActive) {
+      if (agentSpeaking) return "Guardian speaking";
+      if (isMuted) return "Microphone muted";
+      return "Listening";
+    }
+    if (status === "error") return "Connection interrupted";
+    return "Ready for calls";
+  })();
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900 selection:bg-emerald-100 selection:text-emerald-950">
+      <header className="w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <ShieldCheck
+              className="w-5 h-5 text-[#0D6E52]"
+              aria-hidden="true"
+            />
+            <span className="font-[family-name:var(--font-display)] text-lg font-semibold tracking-tight text-slate-900 whitespace-nowrap">
+              Kaapaan AI
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="hidden lg:flex items-center gap-2 text-xs text-slate-500 whitespace-nowrap">
+              <span>{firebaseUser.email}</span>
+              <span className="text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-[family-name:var(--font-mono)] text-slate-700 capitalize">
+                {governanceRole}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={!canMutate}
+              onClick={() => setShowSetup(true)}
+              className="inline-flex items-center gap-2 min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Settings2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Protection setup</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!canMutate}
+              onClick={handleToggleEmergencyLock}
+              className={`inline-flex items-center gap-2 min-h-[40px] px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
+                addressLock.locked
+                  ? "bg-slate-900 hover:bg-slate-800 text-white focus-visible:ring-slate-900"
+                  : "bg-red-600 hover:bg-red-700 text-white focus-visible:ring-red-600"
+              }`}
+            >
+              {addressLock.locked ? (
+                <>
+                  <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Unlock address</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Lock my address</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              title="Sign out"
+              aria-label="Sign out"
+              className="inline-flex items-center justify-center min-h-[40px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition-colors cursor-pointer shrink-0"
+            >
+              <LogOut className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div
+        role="status"
+        className={`w-full border-b transition-colors ${
+          emergencyStop
+            ? "bg-red-100 border-red-300 text-red-950"
+            : addressLock.locked
+              ? "bg-red-50 border-red-200 text-red-900"
+              : "bg-emerald-50/70 border-emerald-200/70 text-emerald-950"
+        }`}
+      >
+        <div className="max-w-7xl mx-auto px-5 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+          <div className="flex flex-wrap items-center gap-2 font-medium">
+            {emergencyStop ? (
+              <>
+                <AlertOctagon
+                  className="w-4 h-4 text-red-700 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Emergency Stop Active · Autonomous agent &amp; calls paused</span>
+              </>
+            ) : addressLock.locked ? (
+              <>
+                <Lock
+                  className="w-4 h-4 text-red-600 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Address status: Locked</span>
+                <span className="text-red-400" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-normal text-red-800">
+                  {addressLock.hours ?? 24}h lockdown ({addressLock.reason})
+                </span>
+              </>
+            ) : (
+              <>
+                <ShieldCheck
+                  className="w-4 h-4 text-[#0D6E52] shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Address status: Protected</span>
+                <span className="text-emerald-700/40" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-normal text-emerald-900/80">
+                  {residentProfile.address}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
+            <span>
+              Emergency contact: {residentProfile.emergencyContactName}
+            </span>
+            {policies.length > 0 && (
+              <>
+                <span className="text-slate-300" aria-hidden="true">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-900">
+                  <span>
+                    Policy: {policies[0].rule}
+                    {policies.length > 1
+                      ? ` (+${policies.length - 1} more)`
+                      : ""}
+                  </span>
+                  {canMutate && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePolicy(policies[0].id)}
+                      aria-label={`Remove policy ${policies[0].rule}`}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="w-full bg-white border-b border-slate-200/80">
+        <nav
+          aria-label="Kaapaan AI modules"
+          className="max-w-7xl mx-auto px-5 sm:px-8 flex items-center gap-1 overflow-x-auto"
+        >
+          {(
+            [
+              {
+                id: "guardian",
+                label: "Guardian & Orders",
+                icon: ShieldCheck,
+                badge: orders.length > 0 ? orders.length : undefined,
+              },
+              {
+                id: "governance",
+                label: "Governance",
+                icon: Shield,
+                badge:
+                  pendingConfirmationOrders.length > 0
+                    ? pendingConfirmationOrders.length
+                    : undefined,
+              },
+              {
+                id: "integrations",
+                label: "Integrations",
+                icon: Cable,
+              },
+              {
+                id: "economics",
+                label: "Economics",
+                icon: BarChart3,
+              },
+            ] as Array<{
+              id: WorkspaceTab;
+              label: string;
+              icon: typeof ShieldCheck;
+              badge?: number;
+            }>
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? "border-[#0D6E52] text-[#0D6E52]"
+                    : "border-transparent text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Icon className="w-4 h-4" aria-hidden="true" />
+                <span>{tab.label}</span>
+                {tab.badge !== undefined && (
+                  <span className="font-[family-name:var(--font-mono)] text-[11px] tabular-nums text-slate-500">
+                    ({tab.badge})
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-5 sm:px-8 py-6 sm:py-8 flex flex-col gap-6">
+        {firestoreError && (
+          <div
+            role="alert"
+            className="w-full px-4 py-3 rounded-xl border border-red-200 bg-red-50 text-red-900 text-xs sm:text-sm flex items-start justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle
+                className="w-4 h-4 mt-0.5 shrink-0 text-red-600"
+                aria-hidden="true"
+              />
+              <span>{firestoreError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFirestoreError(null)}
+              aria-label="Dismiss Firestore error"
+              className="text-red-500 hover:text-red-800 shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {activeTab === "guardian" && (
+          <>
+            <section
+              aria-label="Protection metrics"
+              className="w-full grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200/90 rounded-2xl shadow-sm divide-y lg:divide-y-0 lg:divide-x divide-slate-200/80"
+            >
+              <div className="px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">
+                  Suspicious orders blocked
+                </div>
+                <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
+                  {blockedCount}
+                  <span className="text-sm font-normal text-slate-400 ml-1">
+                    / {suspiciousTotal}
+                  </span>
+                </div>
+              </div>
+
+              <div className="px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">
+                  Alert to decision
+                </div>
+                <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
+                  {alertToDecisionSec !== null
+                    ? `${alertToDecisionSec.toFixed(1)} s`
+                    : "—"}
+                </div>
+              </div>
+
+              <div className="px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">
+                  Response latency
+                </div>
+                <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
+                  {responseLatencyMs !== null
+                    ? `${responseLatencyMs} ms`
+                    : "—"}
+                </div>
+              </div>
+
+              <div className="px-5 py-4">
+                <div className="text-xs font-medium text-slate-500">
+                  Est. cost per voice call
+                </div>
+                <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
+                  ${lastCallCostUsd.toFixed(4)}
+                  <span className="text-xs font-normal text-slate-400 ml-1.5">
+                    (~$0.032/min)
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-5 w-full bg-white border border-slate-200/90 rounded-2xl shadow-sm p-6 sm:p-8 flex flex-col items-center text-center">
+                <div className="w-full flex items-center justify-between text-xs text-slate-500 pb-4 mb-5 border-b border-slate-100">
+                  <span>Voice guardian</span>
+                  <span className="font-[family-name:var(--font-mono)] tabular-nums text-slate-700">
+                    Latency:{" "}
+                    {responseLatencyMs !== null
+                      ? `${responseLatencyMs} ms`
+                      : "— ms"}
+                  </span>
+                </div>
+
+                <div className="relative flex items-center justify-center w-40 h-40 sm:w-44 sm:h-44 mb-6">
+                  <div
+                    className="absolute inset-0 rounded-full bg-emerald-600/10 transition-transform duration-150 ease-out will-change-transform"
+                    style={{
+                      transform: `scale(${outerScale})`,
+                      opacity: isCallActive ? 0.45 + activeEnergy * 0.55 : 0.2,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <div
+                    className="absolute inset-4 rounded-full border border-emerald-700/15 bg-emerald-50/70 transition-transform duration-150 ease-out will-change-transform"
+                    style={{
+                      transform: `scale(${middleScale})`,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <div
+                    className={`relative z-10 w-24 h-24 rounded-full flex items-center justify-center border transition-colors duration-200 ${
+                      isCallActive
+                        ? agentSpeaking
+                          ? "bg-[#0D6E52] border-[#0A5740] text-white"
+                          : "bg-slate-900 border-slate-800 text-white"
+                        : isConnecting
+                          ? "bg-slate-100 border-slate-200 text-slate-600"
+                          : "bg-white border-slate-200 text-[#0D6E52]"
+                    }`}
+                  >
+                    {isCallActive ? (
+                      agentSpeaking ? (
+                        <Volume2 className="w-8 h-8" aria-hidden="true" />
+                      ) : isMuted ? (
+                        <MicOff
+                          className="w-8 h-8 text-slate-300"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Mic className="w-8 h-8" aria-hidden="true" />
+                      )
+                    ) : (
+                      <ShieldCheck className="w-9 h-9" aria-hidden="true" />
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-center gap-2.5 text-sm font-medium text-slate-600 mb-2.5">
+                  {isCallActive && (
+                    <span
+                      className="w-2 h-2 rounded-full bg-[#0D6E52]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{statusText}</span>
+                  {isCallActive && (
+                    <>
+                      <span className="text-slate-300" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-[family-name:var(--font-mono)] tabular-nums text-slate-900">
+                        {formatDuration(elapsedSeconds)}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <h1 className="font-[family-name:var(--font-display)] text-2xl font-semibold tracking-tight text-slate-900 text-balance max-w-md mb-2">
+                  {activeOrder
+                    ? `Reviewing ${activeOrder.id}`
+                    : isCallActive
+                      ? "Delivery guardian on the line"
+                      : "Doorstep delivery guardian"}
+                </h1>
+
+                <p className="text-sm text-slate-600 max-w-md leading-relaxed mb-5">
+                  {activeOrder
+                    ? `${activeOrder.platform} · ${activeOrder.store} · ₹${activeOrder.amount.toLocaleString("en-IN")} ${activeOrder.paymentType} · ${activeOrder.eta}`
+                    : isCallActive
+                      ? "Interrupt anytime in English, தமிழ், or Tanglish — Kaapaan stops immediately and adapts to your language."
+                      : "A consent layer for your doorstep. Press Start call, click any High-risk order, or report an unwanted delivery."}
+                </p>
+
+                {(isCallActive || bargeInCount > 0) && (
+                  <div className="w-full mb-5 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/80 text-left text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-700">
+                        Language:{" "}
+                        <span className="text-[#0D6E52]">{detectedLanguage}</span>
+                      </span>
+                      <span className="font-[family-name:var(--font-mono)] text-slate-600 tabular-nums">
+                        Barge-ins: {bargeInCount} · Voice:{" "}
+                        {(voiceInputSeconds + voiceOutputSeconds).toFixed(1)}s
+                      </span>
+                    </div>
+                    {bargeInEvents.length > 0 && (
+                      <div className="text-[11px] text-slate-600">
+                        Last barge-in ({bargeInEvents[0].stopLatencyMs}ms stop):{" "}
+                        <span className="text-slate-800 font-medium">
+                          {bargeInEvents[0].callerText ||
+                            "Caller interrupted guardian speech"}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(error || micNotice) && (
+                  <div
+                    role="alert"
+                    className="w-full mb-5 px-4 py-3 rounded-xl border border-red-200 bg-red-50 text-red-800 text-sm flex items-start gap-2.5 text-left"
+                  >
+                    <AlertCircle
+                      className="w-4 h-4 mt-0.5 shrink-0 text-red-600"
+                      aria-hidden="true"
+                    />
+                    <span>{error ?? micNotice}</span>
+                  </div>
+                )}
+
+                {isCallActive && audioOutputBlocked && (
+                  <div className="w-full mb-5 px-4 py-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-950 text-sm flex flex-wrap items-center justify-between gap-3 text-left">
+                    <span>Browser paused speaker playback for this call.</span>
+                    <button
+                      type="button"
+                      onClick={() => void enableSpeakerAudio()}
+                      className="inline-flex items-center gap-2 min-h-[36px] px-3.5 py-1.5 rounded-lg bg-amber-900 hover:bg-amber-800 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Tap to enable speaker audio</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-3 w-full">
+                  {!isCallActive && !isConnecting && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleManualStartCall}
+                        className="inline-flex items-center justify-center gap-2.5 min-h-[48px] px-7 py-3 rounded-xl bg-[#0D6E52] hover:bg-[#0A5740] active:scale-[0.99] text-white font-medium text-base transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D6E52] focus-visible:ring-offset-2 whitespace-nowrap cursor-pointer"
+                      >
+                        <Phone className="w-4 h-4" aria-hidden="true" />
+                        <span>Start call</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleReportUnwantedCall}
+                        className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 font-medium text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-2 whitespace-nowrap cursor-pointer"
+                      >
+                        <ShieldAlert
+                          className="w-4 h-4 text-amber-600"
+                          aria-hidden="true"
+                        />
+                        <span>Report unwanted delivery</span>
+                      </button>
+                    </>
+                  )}
+
+                  {isConnecting && (
+                    <>
+                      <button
+                        type="button"
+                        disabled
+                        className="inline-flex items-center justify-center gap-2.5 min-h-[48px] px-7 py-3 rounded-xl bg-slate-200 text-slate-600 font-medium text-base whitespace-nowrap cursor-not-allowed"
+                      >
+                        <span>Connecting...</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={endCall}
+                        className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-base transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <span>Cancel</span>
+                      </button>
+                    </>
+                  )}
+
+                  {isCallActive && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        className={`inline-flex items-center justify-center gap-2 min-h-[48px] px-6 py-3 rounded-xl border font-medium text-base transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-2 whitespace-nowrap cursor-pointer ${
+                          isMuted
+                            ? "bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100"
+                            : "bg-white border-slate-200 text-slate-800 hover:bg-slate-50"
+                        }`}
+                      >
+                        {isMuted ? (
+                          <MicOff className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <Mic className="w-4 h-4" aria-hidden="true" />
+                        )}
+                        <span>{isMuted ? "Unmute" : "Mute"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={endCall}
+                        className="inline-flex items-center justify-center gap-2 min-h-[48px] px-7 py-3 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-medium text-base transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 whitespace-nowrap cursor-pointer"
+                      >
+                        <PhoneOff className="w-4 h-4" aria-hidden="true" />
+                        <span>End call</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {transcript.length > 0 && (
+                  <div className="w-full mt-7 pt-5 border-t border-slate-200/80 text-left">
+                    <h2 className="text-xs font-medium text-slate-500 mb-3">
+                      Live conversation
+                    </h2>
+                    <div className="max-h-48 overflow-y-auto space-y-3 pr-1">
+                      {transcript.map((entry) => (
+                        <div key={entry.id} className="text-sm leading-relaxed">
+                          <span
+                            className={`font-medium mr-2 ${
+                              entry.speaker === "guardian"
+                                ? "text-[#0D6E52]"
+                                : "text-slate-900"
+                            }`}
+                          >
+                            {entry.speaker === "guardian"
+                              ? "Kaapaan:"
+                              : "Caller:"}
+                          </span>
+                          <span className="text-slate-700">{entry.text}</span>
+                        </div>
+                      ))}
+                      <div ref={transcriptEndRef} />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-7 w-full flex flex-col gap-6">
+                <OrdersDashboard
+                  orders={orders}
+                  analyzingRisk={analyzingRisk}
+                  riskError={riskError}
+                  activeOrderId={activeOrder?.id}
+                  blockedSenders={blockedSenders}
+                  autoCancelEnabled={residentProfile.rules.autoCancelOnTimeout}
+                  nowMs={nowMs}
+                  canAct={canMutate}
+                  onReviewRiskyOrder={handleReviewRiskyOrder}
+                  onConfirmOrderDecision={(order, decision) =>
+                    void handleConfirmOrderDecision(
+                      order,
+                      decision,
+                      "human_review"
+                    )
+                  }
+                  onRetryRiskAnalysis={() => {
+                    if (
+                      ordersRef.current.length === 0 &&
+                      lastConsentPlatformRef.current
+                    ) {
+                      void handleSimulateOrder(lastConsentPlatformRef.current);
+                    } else {
+                      void runRiskAnalysis();
+                    }
+                  }}
+                  onSimulateOrder={(platform) =>
+                    void handleSimulateOrder(platform)
+                  }
+                  onClearOrders={handleClearOrders}
+                />
+
+                <IntegrationView snapshot={integrationSnapshot} />
+
+                <IncidentHistory incidents={incidents} />
+              </div>
+            </div>
+          </>
+        )}
+
+        {activeTab === "governance" && (
+          <GovernancePanel
+            role={governanceRole}
+            persistedRole={persistedGovernanceRole}
+            emergencyStop={emergencyStop}
+            consentPreferences={consentPreferences}
+            pendingOrders={pendingConfirmationOrders}
+            agentLogs={agentLogs}
+            consentDecisions={consentDecisions}
+            savingGovernance={savingGovernance}
+            onChangeRole={(r) => void handleChangeGovernanceRole(r)}
+            onToggleEmergencyStop={() => void handleToggleEmergencyStop()}
+            onUpdateConsentPreferences={(prefs) =>
+              void handleUpdateConsentPreferences(prefs)
+            }
+            onHumanConfirmOrder={(order, decision) =>
+              void handleConfirmOrderDecision(order, decision, "human_review")
+            }
+          />
+        )}
+
+        {activeTab === "integrations" && (
+          <IntegrationView snapshot={integrationSnapshot} defaultOpen={true} />
+        )}
+
+        {activeTab === "economics" && (
+          <EconomicsPanel metrics={usageMetrics} orders={orders} />
+        )}
+      </main>
+
+      <footer className="w-full max-w-7xl mx-auto px-5 sm:px-8 pb-6 pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+        <span>
+          Kaapaan AI · Firebase Auth, Cloud Firestore &amp; Gemini Live connected.
+        </span>
+        <span>Delivery partner webhooks run in simulated adapter mode.</span>
+      </footer>
+    </div>
+  );
+}

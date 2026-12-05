@@ -1,0 +1,571 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerUid) {
+      return isVerifiedUser() && request.auth.uid == ownerUid;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStringList(listVal, maxItems, maxItemLen) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= maxItemLen));
+    }
+
+    function isValidConsentPreferences(prefs) {
+      return prefs is map &&
+        prefs.keys().hasAll([
+          'voiceScreeningEnabled',
+          'piiMaskingEnabled',
+          'retentionDays',
+          'requireHumanApprovalForReject',
+          'requireHumanApprovalForLock'
+        ]) &&
+        prefs.keys().hasOnly([
+          'voiceScreeningEnabled',
+          'piiMaskingEnabled',
+          'retentionDays',
+          'requireHumanApprovalForReject',
+          'requireHumanApprovalForLock'
+        ]) &&
+        prefs.voiceScreeningEnabled is bool &&
+        prefs.piiMaskingEnabled is bool &&
+        prefs.retentionDays is int &&
+        prefs.retentionDays in [7, 30, 90] &&
+        prefs.requireHumanApprovalForReject is bool &&
+        prefs.requireHumanApprovalForLock is bool;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'role',
+          'governanceRole',
+          'residentName',
+          'preferredLanguage',
+          'phoneNumber',
+          'emergencyContactName',
+          'emergencyContactPhone',
+          'setupCompleted',
+          'emergencyStop',
+          'consentPreferences',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'role',
+          'governanceRole',
+          'residentName',
+          'preferredLanguage',
+          'phoneNumber',
+          'emergencyContactName',
+          'emergencyContactPhone',
+          'setupCompleted',
+          'emergencyStop',
+          'consentPreferences',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        isValidString(data.email, 3, 160) &&
+        data.role == 'owner' &&
+        data.governanceRole in ['owner', 'guardian', 'auditor'] &&
+        isValidString(data.residentName, 1, 100) &&
+        data.preferredLanguage in ['English', 'Tamil', 'Tanglish'] &&
+        isValidString(data.phoneNumber, 5, 32) &&
+        isValidString(data.emergencyContactName, 1, 100) &&
+        isValidString(data.emergencyContactPhone, 5, 32) &&
+        data.setupCompleted is bool &&
+        data.emergencyStop is bool &&
+        isValidConsentPreferences(data.consentPreferences) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRulesMap(rules) {
+      return rules is map &&
+        rules.keys().hasAll([
+          'unknownSenders',
+          'codFromUnknown',
+          'lateNightAlwaysCall',
+          'autoCancelOnTimeout',
+          'demoTimerSeconds'
+        ]) &&
+        rules.keys().hasOnly([
+          'unknownSenders',
+          'codFromUnknown',
+          'lateNightAlwaysCall',
+          'autoCancelOnTimeout',
+          'demoTimerSeconds'
+        ]) &&
+        rules.unknownSenders in ['ask', 'auto-reject'] &&
+        rules.codFromUnknown in ['reject', 'ask'] &&
+        rules.lateNightAlwaysCall is bool &&
+        rules.autoCancelOnTimeout is bool &&
+        rules.demoTimerSeconds in [20, 300];
+    }
+
+    function isValidAddressLockMap(lockMap) {
+      return lockMap is map &&
+        lockMap.keys().hasAll(['locked', 'hours', 'reason', 'lockedAt']) &&
+        lockMap.keys().hasOnly(['locked', 'hours', 'reason', 'lockedAt']) &&
+        lockMap.locked is bool &&
+        (lockMap.hours == null || (lockMap.hours is number && lockMap.hours >= 0 && lockMap.hours <= 168)) &&
+        (lockMap.reason == null || isValidString(lockMap.reason, 0, 200)) &&
+        (lockMap.lockedAt == null || isValidString(lockMap.lockedAt, 0, 60));
+    }
+
+    function isValidProtectedAddress(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'address',
+          'trustedSenders',
+          'trustedStores',
+          'blockedSenders',
+          'activePolicies',
+          'rules',
+          'addressLock',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'address',
+          'trustedSenders',
+          'trustedStores',
+          'blockedSenders',
+          'activePolicies',
+          'rules',
+          'addressLock',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidString(data.address, 5, 240) &&
+        isValidStringList(data.trustedSenders, 30, 100) &&
+        isValidStringList(data.trustedStores, 30, 120) &&
+        isValidStringList(data.blockedSenders, 50, 120) &&
+        isValidStringList(data.activePolicies, 20, 200) &&
+        isValidRulesMap(data.rules) &&
+        isValidAddressLockMap(data.addressLock) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryEvent(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'orderId',
+          'platform',
+          'providerMode',
+          'store',
+          'sender',
+          'item',
+          'amount',
+          'paymentType',
+          'time',
+          'eta',
+          'status',
+          'platformStatus',
+          'consentDecision',
+          'riskLevel',
+          'riskReason',
+          'confirmationState',
+          'holdExpiresAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'orderId',
+          'platform',
+          'providerMode',
+          'store',
+          'sender',
+          'item',
+          'amount',
+          'paymentType',
+          'time',
+          'eta',
+          'status',
+          'platformStatus',
+          'consentDecision',
+          'riskLevel',
+          'riskReason',
+          'confirmationState',
+          'holdExpiresAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.orderId) &&
+        data.orderId.size() <= 64 &&
+        data.platform in ['Amazon', 'Flipkart', 'Zomato', 'Swiggy', 'Other'] &&
+        data.providerMode in ['simulated', 'partner_api'] &&
+        isValidString(data.store, 1, 120) &&
+        isValidString(data.sender, 1, 120) &&
+        isValidString(data.item, 1, 160) &&
+        data.amount is number &&
+        data.amount >= 0 &&
+        data.amount <= 500000 &&
+        data.paymentType in ['COD', 'Prepaid'] &&
+        isValidString(data.time, 1, 40) &&
+        isValidString(data.eta, 1, 80) &&
+        data.status in [
+          'Verified',
+          'Delivered',
+          'Held, waiting for resident',
+          'Pending Review',
+          'Approved',
+          'Rejected',
+          'Sender Blocked',
+          'Auto-Cancelled'
+        ] &&
+        data.platformStatus in ['held', 'released', 'cancelled'] &&
+        data.consentDecision in ['proceed', 'hold', 'block'] &&
+        data.riskLevel in ['Low', 'Medium', 'High'] &&
+        isValidString(data.riskReason, 1, 280) &&
+        data.confirmationState in ['not_required', 'awaiting_confirmation', 'confirmed'] &&
+        data.holdExpiresAt is number &&
+        data.holdExpiresAt >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isTerminalDeliveryStatus(status) {
+      return status in ['Verified', 'Delivered', 'Approved', 'Rejected', 'Sender Blocked', 'Auto-Cancelled'];
+    }
+
+    function isValidConsentDecision(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'deliveryEventId',
+          'orderId',
+          'decision',
+          'channel',
+          'explicitConfirmation',
+          'reason',
+          'platformConfirmed',
+          'providerMode',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'deliveryEventId',
+          'orderId',
+          'decision',
+          'channel',
+          'explicitConfirmation',
+          'reason',
+          'platformConfirmed',
+          'providerMode',
+          'createdAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.deliveryEventId) &&
+        isValidString(data.orderId, 1, 64) &&
+        data.decision in ['approve', 'reject', 'hold', 'block', 'timeout'] &&
+        data.channel in ['voice', 'human_review', 'auto_policy', 'timeout'] &&
+        data.explicitConfirmation is bool &&
+        isValidString(data.reason, 1, 280) &&
+        data.platformConfirmed is bool &&
+        data.providerMode in ['simulated', 'partner_api'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidIncident(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'orderId',
+          'platform',
+          'action',
+          'reason',
+          'evidence',
+          'timeLabel',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'orderId',
+          'platform',
+          'action',
+          'reason',
+          'evidence',
+          'timeLabel',
+          'createdAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidString(data.orderId, 1, 80) &&
+        isValidString(data.platform, 1, 40) &&
+        isValidString(data.action, 1, 100) &&
+        isValidString(data.reason, 1, 300) &&
+        isValidString(data.evidence, 0, 360) &&
+        isValidString(data.timeLabel, 1, 40) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAgentExecutionLog(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'orderId',
+          'toolName',
+          'stepPhase',
+          'status',
+          'inputSummary',
+          'outputSummary',
+          'modelName',
+          'promptTokens',
+          'outputTokens',
+          'latencyMs',
+          'piiMasked',
+          'simulatedPlatform',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'orderId',
+          'toolName',
+          'stepPhase',
+          'status',
+          'inputSummary',
+          'outputSummary',
+          'modelName',
+          'promptTokens',
+          'outputTokens',
+          'latencyMs',
+          'piiMasked',
+          'simulatedPlatform',
+          'createdAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidString(data.orderId, 1, 80) &&
+        isValidString(data.toolName, 1, 80) &&
+        isValidString(data.stepPhase, 1, 80) &&
+        data.status in ['success', 'blocked', 'awaiting_confirmation', 'error'] &&
+        isValidString(data.inputSummary, 0, 400) &&
+        isValidString(data.outputSummary, 0, 400) &&
+        isValidString(data.modelName, 1, 80) &&
+        data.promptTokens is number && data.promptTokens >= 0 &&
+        data.outputTokens is number && data.outputTokens >= 0 &&
+        data.latencyMs is number && data.latencyMs >= 0 &&
+        data.piiMasked is bool &&
+        data.simulatedPlatform is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUsageMetric(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'category',
+          'modelName',
+          'promptTokens',
+          'outputTokens',
+          'voiceInputSeconds',
+          'voiceOutputSeconds',
+          'bargeInCount',
+          'backendOpsCount',
+          'estimatedCostUsd',
+          'orderId',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'category',
+          'modelName',
+          'promptTokens',
+          'outputTokens',
+          'voiceInputSeconds',
+          'voiceOutputSeconds',
+          'bargeInCount',
+          'backendOpsCount',
+          'estimatedCostUsd',
+          'orderId',
+          'createdAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.category in ['voice_call', 'agent_workflow', 'consent_check', 'risk_scoring', 'firestore_op'] &&
+        isValidString(data.modelName, 1, 80) &&
+        data.promptTokens is number && data.promptTokens >= 0 &&
+        data.outputTokens is number && data.outputTokens >= 0 &&
+        data.voiceInputSeconds is number && data.voiceInputSeconds >= 0 &&
+        data.voiceOutputSeconds is number && data.voiceOutputSeconds >= 0 &&
+        data.bargeInCount is number && data.bargeInCount >= 0 &&
+        data.backendOpsCount is number && data.backendOpsCount >= 0 &&
+        data.estimatedCostUsd is number && data.estimatedCostUsd >= 0 &&
+        isValidString(data.orderId, 1, 80) &&
+        data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'governanceRole',
+          'residentName',
+          'preferredLanguage',
+          'phoneNumber',
+          'emergencyContactName',
+          'emergencyContactPhone',
+          'setupCompleted',
+          'emergencyStop',
+          'consentPreferences',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /protectedAddresses/{addressId} {
+      allow get: if isValidId(addressId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(addressId) &&
+        isVerifiedUser() &&
+        isValidProtectedAddress(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(addressId) &&
+        isOwner(existing().ownerUid) &&
+        isValidProtectedAddress(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'address',
+          'trustedSenders',
+          'trustedStores',
+          'blockedSenders',
+          'activePolicies',
+          'rules',
+          'addressLock',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(addressId) && isOwner(existing().ownerUid);
+    }
+
+    match /deliveryEvents/{eventId} {
+      allow get: if isValidId(eventId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(eventId) &&
+        isVerifiedUser() &&
+        isValidDeliveryEvent(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId) &&
+        isOwner(existing().ownerUid) &&
+        !isTerminalDeliveryStatus(existing().status) &&
+        isValidDeliveryEvent(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().orderId == existing().orderId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'platformStatus',
+          'riskLevel',
+          'riskReason',
+          'confirmationState',
+          'holdExpiresAt',
+          'eta',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(eventId) && isOwner(existing().ownerUid);
+    }
+
+    match /consentDecisions/{decisionId} {
+      allow get: if isValidId(decisionId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(decisionId) &&
+        isVerifiedUser() &&
+        isValidConsentDecision(incoming()) &&
+        incoming().createdAt == request.time &&
+        (
+          (
+            exists(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)) &&
+            get(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)).data.ownerUid == request.auth.uid
+          ) ||
+          (
+            existsAfter(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)) &&
+            getAfter(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)).data.ownerUid == request.auth.uid
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    match /incidents/{incidentId} {
+      allow get: if isValidId(incidentId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(incidentId) &&
+        isVerifiedUser() &&
+        isValidIncident(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /agentExecutionLogs/{logId} {
+      allow get: if isValidId(logId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(logId) &&
+        isVerifiedUser() &&
+        isValidAgentExecutionLog(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /usageMetrics/{metricId} {
+      allow get: if isValidId(metricId) && isOwner(existing().ownerUid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(metricId) &&
+        isVerifiedUser() &&
+        isValidUsageMetric(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

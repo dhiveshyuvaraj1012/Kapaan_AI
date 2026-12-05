@@ -1,0 +1,731 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated resident account, preferences, consent settings, and emergency stop state.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the resident."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the resident."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Verified email address of the resident."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner"],
+          "description": "Account ownership role (strictly owner on self-registration)."
+        },
+        "governanceRole": {
+          "type": "string",
+          "enum": ["owner", "guardian", "auditor"],
+          "description": "Active governance permission view for household administration."
+        },
+        "residentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Resident display name."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["English", "Tamil", "Tanglish"],
+          "description": "Preferred spoken voice guardian language."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 32,
+          "description": "Resident contact phone number."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 240,
+          "description": "Resident primary protected doorstep address."
+        },
+        "emergencyContactName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Emergency family contact name."
+        },
+        "emergencyContactPhone": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 32,
+          "description": "Emergency family contact phone number."
+        },
+        "trustedSenders": {
+          "type": "array",
+          "description": "Bounded list of up to 30 trusted sender names."
+        },
+        "trustedStores": {
+          "type": "array",
+          "description": "Bounded list of up to 30 trusted store names."
+        },
+        "rules": {
+          "type": "object",
+          "description": "Delivery screening and auto-cancel rules."
+        },
+        "setupCompleted": {
+          "type": "boolean",
+          "description": "Whether initial doorstep protection setup has been completed."
+        },
+        "emergencyStop": {
+          "type": "boolean",
+          "description": "Governance emergency kill-switch halting autonomous agent rejections."
+        },
+        "consentPreferences": {
+          "type": "object",
+          "description": "Explicit resident consent and PII governance controls."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "uid",
+        "email",
+        "role",
+        "governanceRole",
+        "residentName",
+        "preferredLanguage",
+        "phoneNumber",
+        "address",
+        "emergencyContactName",
+        "emergencyContactPhone",
+        "trustedSenders",
+        "trustedStores",
+        "rules",
+        "setupCompleted",
+        "emergencyStop",
+        "consentPreferences",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProtectedAddress": {
+      "title": "ProtectedAddress",
+      "description": "Protected doorstep address with trusted senders/stores, blocked senders, screening rules, and lock state.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 240,
+          "description": "Protected street address."
+        },
+        "trustedSenders": {
+          "type": "array",
+          "description": "Bounded list of up to 30 trusted sender names."
+        },
+        "trustedStores": {
+          "type": "array",
+          "description": "Bounded list of up to 30 trusted store names."
+        },
+        "blockedSenders": {
+          "type": "array",
+          "description": "Bounded list of up to 50 blocked sender identifiers."
+        },
+        "activePolicies": {
+          "type": "array",
+          "description": "Bounded list of up to 20 active voice/governance policy rules."
+        },
+        "rules": {
+          "type": "object",
+          "description": "Delivery screening and auto-cancel rules."
+        },
+        "addressLock": {
+          "type": "object",
+          "description": "Current address lockdown state."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "address",
+        "trustedSenders",
+        "trustedStores",
+        "blockedSenders",
+        "activePolicies",
+        "rules",
+        "addressLock",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeliveryEvent": {
+      "title": "DeliveryEvent",
+      "description": "Incoming delivery event evaluated by the modular provider layer and Gemini agent.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Order reference identifier."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["Amazon", "Flipkart", "Zomato", "Swiggy", "Other"],
+          "description": "Delivery provider name."
+        },
+        "providerMode": {
+          "type": "string",
+          "enum": ["simulated", "partner_api"],
+          "description": "Indicates whether event came from simulated adapter or live partner API."
+        },
+        "store": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Merchant or restaurant name."
+        },
+        "sender": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Sender label or masked contact."
+        },
+        "item": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Order item summary."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Order value in INR."
+        },
+        "paymentType": {
+          "type": "string",
+          "enum": ["COD", "Prepaid"],
+          "description": "Payment method."
+        },
+        "time": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display arrival/order time."
+        },
+        "eta": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Estimated delivery timing."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Verified",
+            "Delivered",
+            "Held, waiting for resident",
+            "Pending Review",
+            "Approved",
+            "Rejected",
+            "Sender Blocked",
+            "Auto-Cancelled"
+          ],
+          "description": "Current guardian verification status."
+        },
+        "platformStatus": {
+          "type": "string",
+          "enum": ["held", "released", "cancelled"],
+          "description": "Simulated or confirmed platform dispatch status."
+        },
+        "consentDecision": {
+          "type": "string",
+          "enum": ["proceed", "hold", "block"],
+          "description": "Initial consent decision returned by the agent."
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["Low", "Medium", "High"],
+          "description": "Assessed risk severity."
+        },
+        "riskReason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 280,
+          "description": "One-line explanation from Gemini risk assessment."
+        },
+        "confirmationState": {
+          "type": "string",
+          "enum": ["not_required", "awaiting_confirmation", "confirmed"],
+          "description": "Whether explicit recipient confirmation has been given."
+        },
+        "holdExpiresAt": {
+          "type": "number",
+          "description": "Epoch milliseconds for auto-cancel timer, or 0 if inactive."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "orderId",
+        "platform",
+        "providerMode",
+        "store",
+        "sender",
+        "item",
+        "amount",
+        "paymentType",
+        "time",
+        "eta",
+        "status",
+        "platformStatus",
+        "consentDecision",
+        "riskLevel",
+        "riskReason",
+        "confirmationState",
+        "holdExpiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConsentDecisionRecord": {
+      "title": "ConsentDecisionRecord",
+      "description": "Immutable record of resident or policy consent decisions for a delivery event.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "deliveryEventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced deliveryEvents document ID."
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Order ID."
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["approve", "reject", "hold", "block", "timeout"],
+          "description": "Recorded decision."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["voice", "human_review", "auto_policy", "timeout"],
+          "description": "How the decision was confirmed."
+        },
+        "explicitConfirmation": {
+          "type": "boolean",
+          "description": "Whether recipient explicitly confirmed."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 280,
+          "description": "Decision rationale."
+        },
+        "platformConfirmed": {
+          "type": "boolean",
+          "description": "True only if a real partner API confirmed; false for simulated adapters."
+        },
+        "providerMode": {
+          "type": "string",
+          "enum": ["simulated", "partner_api"],
+          "description": "Integration mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "deliveryEventId",
+        "orderId",
+        "decision",
+        "channel",
+        "explicitConfirmation",
+        "reason",
+        "platformConfirmed",
+        "providerMode",
+        "createdAt"
+      ]
+    },
+    "IncidentRecord": {
+      "title": "IncidentRecord",
+      "description": "Immutable security and doorstep incident history entry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Order ID or subject label."
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Delivery platform or System."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Action taken."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Summary reason."
+        },
+        "evidence": {
+          "type": "string",
+          "maxLength": 360,
+          "description": "Masked or raw order evidence string."
+        },
+        "timeLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Formatted timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "orderId",
+        "platform",
+        "action",
+        "reason",
+        "evidence",
+        "timeLabel",
+        "createdAt"
+      ]
+    },
+    "AgentExecutionLog": {
+      "title": "AgentExecutionLog",
+      "description": "Immutable audit trail of Gemini agent tool executions and voice barge-in governance events.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Associated order or session ID."
+        },
+        "toolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Name of tool or live voice event executed."
+        },
+        "stepPhase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Workflow stage."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "blocked", "awaiting_confirmation", "error"],
+          "description": "Execution outcome."
+        },
+        "inputSummary": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Sanitized tool input summary."
+        },
+        "outputSummary": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Sanitized tool output summary."
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Gemini model identifier."
+        },
+        "promptTokens": {
+          "type": "number",
+          "description": "Prompt tokens consumed."
+        },
+        "outputTokens": {
+          "type": "number",
+          "description": "Output tokens consumed."
+        },
+        "latencyMs": {
+          "type": "number",
+          "description": "Execution latency in milliseconds."
+        },
+        "piiMasked": {
+          "type": "boolean",
+          "description": "Whether PII masking was applied."
+        },
+        "simulatedPlatform": {
+          "type": "boolean",
+          "description": "Whether delivery provider interaction was simulated."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "orderId",
+        "toolName",
+        "stepPhase",
+        "status",
+        "inputSummary",
+        "outputSummary",
+        "modelName",
+        "promptTokens",
+        "outputTokens",
+        "latencyMs",
+        "piiMasked",
+        "simulatedPlatform",
+        "createdAt"
+      ]
+    },
+    "UsageMetricRecord": {
+      "title": "UsageMetricRecord",
+      "description": "Immutable cost telemetry record for Gemini API tokens, voice seconds, delivery events, and backend operations.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "callId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Unique Live WebSocket call session identifier."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["voice", "agent"],
+          "description": "Unit economics entry type."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["voice_call", "agent_workflow", "consent_check", "risk_scoring", "firestore_op"],
+          "description": "Metered cost category."
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Model or service identifier."
+        },
+        "duration": {
+          "type": "number",
+          "description": "Session or execution duration in seconds."
+        },
+        "promptTokens": {
+          "type": "number",
+          "description": "Input token count."
+        },
+        "outputTokens": {
+          "type": "number",
+          "description": "Output token count."
+        },
+        "tokens": {
+          "type": "number",
+          "description": "Total token count."
+        },
+        "inputAudioSeconds": {
+          "type": "number",
+          "description": "Live call input audio duration in seconds."
+        },
+        "outputAudioSeconds": {
+          "type": "number",
+          "description": "Live call output audio duration in seconds."
+        },
+        "voiceInputSeconds": {
+          "type": "number",
+          "description": "Voice input duration in seconds."
+        },
+        "voiceOutputSeconds": {
+          "type": "number",
+          "description": "Voice output duration in seconds."
+        },
+        "bargeInCount": {
+          "type": "number",
+          "description": "Number of live user interruptions."
+        },
+        "backendOpsCount": {
+          "type": "number",
+          "description": "Backend and Firestore operation units."
+        },
+        "latencyMs": {
+          "type": "number",
+          "description": "Execution latency in milliseconds."
+        },
+        "estimatedCostUsd": {
+          "type": "number",
+          "description": "Calculated USD cost."
+        },
+        "estimatedCostInr": {
+          "type": "number",
+          "description": "Calculated INR cost."
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Associated order or session reference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "category",
+        "modelName",
+        "promptTokens",
+        "outputTokens",
+        "voiceInputSeconds",
+        "voiceOutputSeconds",
+        "bargeInCount",
+        "backendOpsCount",
+        "estimatedCostUsd",
+        "orderId",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Authenticated resident profile, consent preferences, and governance emergency stop state."
+    },
+    "/protectedAddresses/{addressId}": {
+      "schema": {
+        "$ref": "#/entities/ProtectedAddress"
+      },
+      "description": "Resident protected addresses, trusted senders/stores, blocked senders, and screening policies."
+    },
+    "/deliveryEvents/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryEvent"
+      },
+      "description": "Incoming delivery events and consent/verification statuses."
+    },
+    "/consentDecisions/{decisionId}": {
+      "schema": {
+        "$ref": "#/entities/ConsentDecisionRecord"
+      },
+      "description": "Immutable resident consent and rejection confirmation ledger."
+    },
+    "/incidents/{incidentId}": {
+      "schema": {
+        "$ref": "#/entities/IncidentRecord"
+      },
+      "description": "Immutable security incident and doorstep decision history."
+    },
+    "/agentExecutionLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/AgentExecutionLog"
+      },
+      "description": "Immutable Gemini tool execution history and governance audit logs."
+    },
+    "/usageMetrics/{metricId}": {
+      "schema": {
+        "$ref": "#/entities/UsageMetricRecord"
+      },
+      "description": "Immutable usage and unit-economics records per call, agent run, and delivery event."
+    }
+  }
+}

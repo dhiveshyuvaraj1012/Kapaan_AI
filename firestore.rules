@@ -1,0 +1,499 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net: no public or unmatched access allowed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function checkJoinedStrLengths(l, rgx) {
+      return l.join('\u001f').split('\u001f') == l && l.join('\u001f').matches(rgx);
+    }
+
+    function isValidStringList20(listVal) {
+      return listVal is list &&
+        listVal.size() <= 20 &&
+        (listVal.size() == 0 ||
+          checkJoinedStrLengths(listVal, '(?s)^[^\\x1f]{1,200}(\\x1f[^\\x1f]{1,200})*$'));
+    }
+
+    function isValidStringList30(listVal, maxItemLen) {
+      return listVal is list &&
+        listVal.size() <= 30 &&
+        (listVal.size() == 0 ||
+          checkJoinedStrLengths(
+            listVal,
+            maxItemLen == 100
+              ? '(?s)^[^\\x1f]{1,100}(\\x1f[^\\x1f]{1,100})*$'
+              : '(?s)^[^\\x1f]{1,120}(\\x1f[^\\x1f]{1,120})*$'
+          ));
+    }
+
+    function isValidStringList50(listVal) {
+      return listVal is list &&
+        listVal.size() <= 50 &&
+        (listVal.size() == 0 ||
+          checkJoinedStrLengths(listVal, '(?s)^[^\\x1f]{1,120}(\\x1f[^\\x1f]{1,120})*$'));
+    }
+
+    function isValidConsentPreferences(prefs) {
+      return prefs is map &&
+        prefs.size() == 5 &&
+        prefs.keys().hasAll([
+          'voiceScreeningEnabled',
+          'piiMaskingEnabled',
+          'retentionDays',
+          'requireHumanApprovalForReject',
+          'requireHumanApprovalForLock'
+        ]) &&
+        prefs.voiceScreeningEnabled is bool &&
+        prefs.piiMaskingEnabled is bool &&
+        prefs.retentionDays is int &&
+        prefs.retentionDays in [7, 30, 90] &&
+        prefs.requireHumanApprovalForReject is bool &&
+        prefs.requireHumanApprovalForLock is bool;
+    }
+
+    function isValidRulesMap(rules) {
+      return rules is map &&
+        rules.size() == 5 &&
+        rules.keys().hasAll([
+          'unknownSenders',
+          'codFromUnknown',
+          'lateNightAlwaysCall',
+          'autoCancelOnTimeout',
+          'demoTimerSeconds'
+        ]) &&
+        rules.unknownSenders in ['ask', 'auto-reject'] &&
+        rules.codFromUnknown in ['reject', 'ask'] &&
+        rules.lateNightAlwaysCall is bool &&
+        rules.autoCancelOnTimeout is bool &&
+        rules.demoTimerSeconds in [20, 300];
+    }
+
+    function isValidAddressLockMap(lockMap) {
+      return lockMap is map &&
+        lockMap.size() == 4 &&
+        lockMap.keys().hasAll(['locked', 'hours', 'reason', 'lockedAt']) &&
+        lockMap.locked is bool &&
+        (lockMap.hours == null || (lockMap.hours is number && lockMap.hours >= 0 && lockMap.hours <= 168)) &&
+        (lockMap.reason == null || isValidString(lockMap.reason, 0, 200)) &&
+        (lockMap.lockedAt == null || isValidString(lockMap.lockedAt, 0, 60));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.size() == 19 &&
+        data.keys().hasAll([
+          'userId',
+          'uid',
+          'email',
+          'role',
+          'governanceRole',
+          'residentName',
+          'preferredLanguage',
+          'phoneNumber',
+          'address',
+          'emergencyContactName',
+          'emergencyContactPhone',
+          'trustedSenders',
+          'trustedStores',
+          'rules',
+          'setupCompleted',
+          'emergencyStop',
+          'consentPreferences',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId == userId &&
+        data.uid == userId &&
+        isValidString(data.email, 3, 160) &&
+        data.role == 'owner' &&
+        data.governanceRole in ['owner', 'guardian', 'auditor'] &&
+        isValidString(data.residentName, 1, 100) &&
+        data.preferredLanguage in ['English', 'Tamil', 'Tanglish'] &&
+        isValidString(data.phoneNumber, 5, 32) &&
+        isValidString(data.address, 5, 240) &&
+        isValidString(data.emergencyContactName, 1, 100) &&
+        isValidString(data.emergencyContactPhone, 5, 32) &&
+        isValidStringList30(data.trustedSenders, 100) &&
+        isValidStringList30(data.trustedStores, 120) &&
+        isValidRulesMap(data.rules) &&
+        data.setupCompleted is bool &&
+        data.emergencyStop is bool &&
+        isValidConsentPreferences(data.consentPreferences) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProtectedAddress(data, addressId) {
+      return data.size() == 10 &&
+        data.keys().hasAll([
+          'userId',
+          'address',
+          'trustedSenders',
+          'trustedStores',
+          'blockedSenders',
+          'activePolicies',
+          'rules',
+          'addressLock',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId == addressId &&
+        isValidString(data.address, 5, 240) &&
+        isValidStringList30(data.trustedSenders, 100) &&
+        isValidStringList30(data.trustedStores, 120) &&
+        isValidStringList50(data.blockedSenders) &&
+        isValidStringList20(data.activePolicies) &&
+        isValidRulesMap(data.rules) &&
+        isValidAddressLockMap(data.addressLock) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryEvent(data) {
+      return data.size() == 20 &&
+        data.keys().hasAll([
+          'userId',
+          'orderId',
+          'platform',
+          'providerMode',
+          'store',
+          'sender',
+          'item',
+          'amount',
+          'paymentType',
+          'time',
+          'eta',
+          'status',
+          'platformStatus',
+          'consentDecision',
+          'riskLevel',
+          'riskReason',
+          'confirmationState',
+          'holdExpiresAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.orderId) &&
+        data.orderId.size() <= 64 &&
+        data.platform in ['Amazon', 'Flipkart', 'Zomato', 'Swiggy', 'Other'] &&
+        data.providerMode in ['simulated', 'partner_api'] &&
+        isValidString(data.store, 1, 120) &&
+        isValidString(data.sender, 1, 120) &&
+        isValidString(data.item, 1, 160) &&
+        data.amount is number &&
+        data.amount >= 0 &&
+        data.amount <= 500000 &&
+        data.paymentType in ['COD', 'Prepaid'] &&
+        isValidString(data.time, 1, 40) &&
+        isValidString(data.eta, 1, 80) &&
+        data.status in [
+          'Verified',
+          'Delivered',
+          'Held, waiting for resident',
+          'Pending Review',
+          'Approved',
+          'Rejected',
+          'Sender Blocked',
+          'Auto-Cancelled'
+        ] &&
+        data.platformStatus in ['held', 'released', 'cancelled'] &&
+        data.consentDecision in ['proceed', 'hold', 'block'] &&
+        data.riskLevel in ['Low', 'Medium', 'High'] &&
+        isValidString(data.riskReason, 1, 280) &&
+        data.confirmationState in ['not_required', 'awaiting_confirmation', 'confirmed'] &&
+        data.holdExpiresAt is number &&
+        data.holdExpiresAt >= 0 &&
+        data.holdExpiresAt <= 9999999999999 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isTerminalDeliveryStatus(status) {
+      return status in ['Verified', 'Delivered', 'Approved', 'Rejected', 'Sender Blocked', 'Auto-Cancelled'];
+    }
+
+    function isValidDeliveryCreate(data) {
+      return (
+        (data.consentDecision == 'proceed' &&
+          data.status in ['Verified', 'Delivered'] &&
+          data.platformStatus == 'released' &&
+          data.confirmationState in ['not_required', 'confirmed']) ||
+        (data.consentDecision == 'hold' &&
+          data.status in ['Held, waiting for resident', 'Pending Review'] &&
+          data.platformStatus == 'held' &&
+          data.confirmationState == 'awaiting_confirmation') ||
+        (data.consentDecision == 'block' &&
+          data.status in ['Rejected', 'Sender Blocked'] &&
+          data.platformStatus == 'cancelled' &&
+          data.confirmationState in ['not_required', 'confirmed'])
+      );
+    }
+
+    function isValidDeliveryTransition(prev, next) {
+      return !isTerminalDeliveryStatus(prev.status) &&
+        next.userId == prev.userId &&
+        next.orderId == prev.orderId &&
+        next.platform == prev.platform &&
+        next.providerMode == prev.providerMode &&
+        next.store == prev.store &&
+        next.sender == prev.sender &&
+        next.item == prev.item &&
+        next.amount == prev.amount &&
+        next.paymentType == prev.paymentType &&
+        next.time == prev.time &&
+        next.consentDecision == prev.consentDecision &&
+        next.createdAt == prev.createdAt &&
+        (
+          (
+            next.status == prev.status &&
+            next.platformStatus == prev.platformStatus &&
+            next.confirmationState == prev.confirmationState
+          ) ||
+          (
+            next.status == 'Approved' &&
+            next.platformStatus == 'released' &&
+            next.confirmationState == 'confirmed' &&
+            next.holdExpiresAt == 0
+          ) ||
+          (
+            next.status in ['Rejected', 'Sender Blocked', 'Auto-Cancelled'] &&
+            next.platformStatus == 'cancelled' &&
+            next.confirmationState == 'confirmed' &&
+            next.holdExpiresAt == 0
+          )
+        );
+    }
+
+    function isValidConsentDecision(data) {
+      return data.size() == 10 &&
+        data.keys().hasAll([
+          'userId',
+          'deliveryEventId',
+          'orderId',
+          'decision',
+          'channel',
+          'explicitConfirmation',
+          'reason',
+          'platformConfirmed',
+          'providerMode',
+          'createdAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.deliveryEventId) &&
+        isValidString(data.orderId, 1, 64) &&
+        data.decision in ['approve', 'reject', 'hold', 'block', 'timeout'] &&
+        data.channel in ['voice', 'human_review', 'auto_policy', 'timeout'] &&
+        data.explicitConfirmation is bool &&
+        !(data.explicitConfirmation == true && data.channel in ['auto_policy', 'timeout']) &&
+        !(data.decision in ['approve', 'reject'] && data.channel == 'timeout') &&
+        isValidString(data.reason, 1, 280) &&
+        data.platformConfirmed is bool &&
+        data.providerMode in ['simulated', 'partner_api'] &&
+        data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().governanceRole == 'guardian' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isOwner(userId) &&
+        resource != null &&
+        isValidUserProfile(incoming(), userId) &&
+        (!('userId' in existing()) || incoming().userId == existing().userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().governanceRole == existing().governanceRole &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (!('userId' in existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'userId',
+              'residentName',
+              'preferredLanguage',
+              'phoneNumber',
+              'address',
+              'emergencyContactName',
+              'emergencyContactPhone',
+              'trustedSenders',
+              'trustedStores',
+              'rules',
+              'setupCompleted',
+              'emergencyStop',
+              'consentPreferences',
+              'updatedAt'
+            ])
+          ) ||
+          ('userId' in existing() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'residentName',
+              'preferredLanguage',
+              'phoneNumber',
+              'address',
+              'emergencyContactName',
+              'emergencyContactPhone',
+              'trustedSenders',
+              'trustedStores',
+              'rules',
+              'setupCompleted',
+              'emergencyStop',
+              'consentPreferences',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /protectedAddresses/{addressId} {
+      allow get: if isValidId(addressId) && isOwner(addressId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(addressId) &&
+        isOwner(addressId) &&
+        isValidProtectedAddress(incoming(), addressId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(addressId) &&
+        isOwner(addressId) &&
+        resource != null &&
+        isValidProtectedAddress(incoming(), addressId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          ('userId' in existing() &&
+            existing().userId == addressId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'address',
+              'trustedSenders',
+              'trustedStores',
+              'blockedSenders',
+              'activePolicies',
+              'rules',
+              'addressLock',
+              'updatedAt'
+            ])
+          ) ||
+          (!('userId' in existing()) &&
+            'ownerUid' in existing() &&
+            existing().ownerUid == addressId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerUid',
+              'userId',
+              'address',
+              'trustedSenders',
+              'trustedStores',
+              'blockedSenders',
+              'activePolicies',
+              'rules',
+              'addressLock',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /deliveryEvents/{eventId} {
+      allow get: if isValidId(eventId) && resource != null && isOwner(existing().userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(eventId) &&
+        isVerifiedUser() &&
+        isValidDeliveryEvent(incoming()) &&
+        isValidDeliveryCreate(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId) &&
+        resource != null &&
+        isOwner(existing().userId) &&
+        isValidDeliveryEvent(incoming()) &&
+        isValidDeliveryTransition(existing(), incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'platformStatus',
+          'riskLevel',
+          'riskReason',
+          'confirmationState',
+          'holdExpiresAt',
+          'eta',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /consentDecisions/{decisionId} {
+      allow get: if isValidId(decisionId) && resource != null && isOwner(existing().userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(decisionId) &&
+        isVerifiedUser() &&
+        isValidConsentDecision(incoming()) &&
+        incoming().createdAt == request.time &&
+        (
+          (
+            exists(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)) &&
+            get(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)).data.userId == request.auth.uid
+          ) ||
+          (
+            existsAfter(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)) &&
+            getAfter(/databases/$(database)/documents/deliveryEvents/$(incoming().deliveryEventId)).data.userId == request.auth.uid
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    match /incidents/{incidentId} {
+      allow get: if isValidId(incidentId) && resource != null && isOwner(existing().userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    match /agentExecutionLogs/{logId} {
+      allow get: if isValidId(logId) && resource != null && isOwner(existing().userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    match /usageMetrics/{metricId} {
+      allow get: if isValidId(metricId) && resource != null && isOwner(existing().userId);
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+  }
+}
