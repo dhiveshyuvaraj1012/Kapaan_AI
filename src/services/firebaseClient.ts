@@ -943,6 +943,11 @@ export interface CollectionSubscriptions {
     governanceRole: GovernanceRole;
     emergencyStop: boolean;
     consentPreferences: ConsentPreferences;
+    residentName?: string;
+    phoneNumber?: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
+    setupCompleted?: boolean;
     preferredLanguage?: ResidentProfile["preferredLanguage"];
     trustedSenders?: string[];
     trustedStores?: string[];
@@ -972,6 +977,20 @@ export function subscribeUserCollections(
             : "guardian",
         emergencyStop: Boolean(d.emergencyStop),
         consentPreferences: normalizeConsentPreferences(d.consentPreferences),
+        residentName:
+          typeof d.residentName === "string" ? d.residentName : undefined,
+        phoneNumber:
+          typeof d.phoneNumber === "string" ? d.phoneNumber : undefined,
+        emergencyContactName:
+          typeof d.emergencyContactName === "string"
+            ? d.emergencyContactName
+            : undefined,
+        emergencyContactPhone:
+          typeof d.emergencyContactPhone === "string"
+            ? d.emergencyContactPhone
+            : undefined,
+        setupCompleted:
+          typeof d.setupCompleted === "boolean" ? d.setupCompleted : undefined,
         preferredLanguage:
           d.preferredLanguage === "English" ||
           d.preferredLanguage === "Tamil" ||
@@ -1246,6 +1265,7 @@ export function subscribeUserCollections(
               estimatedCostInr,
               orderId: String(d.orderId ?? ""),
               createdAtLabel: timestampToLabel(tsValue),
+              createdAtMs: timestampToMs(tsValue),
             } satisfies UsageMetricEntry,
           };
         })

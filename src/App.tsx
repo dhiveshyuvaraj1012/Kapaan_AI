@@ -77,6 +77,7 @@ import { createSimulatedOrderCandidate } from "./services/deliveryProviders";
 import {
   checkDelivery,
   confirmDeliveryDecision,
+  fetchServerUsageMetrics,
   processDeliveryWithAgent,
   sendPlatformWebhook,
 } from "./services/platformConsentApi";
@@ -105,7 +106,9 @@ function loadInitialTabPreference(): WorkspaceTab {
   return "guardian";
 }
 
-const LIVE_COST_PER_SECOND_USD = 0.032 / 60;
+const LIVE_AUDIO_INPUT_PRICE = 0.000075;
+const LIVE_AUDIO_OUTPUT_PRICE = 0.0003;
+const USD_TO_INR = 85;
 const TERMINAL_STATUSES = new Set<OrderStatus>([
   "Verified",
   "Delivered",
@@ -147,6 +150,15 @@ function parseMaxOrderSequence(orders: DeliveryOrder[]): number {
   return max;
 }
 
+function inferDeliveryPlatform(text: string): DeliveryPlatform {
+  const lower = text.toLowerCase();
+  if (lower.includes("amazon")) return "Amazon";
+  if (lower.includes("flipkart")) return "Flipkart";
+  if (lower.includes("zomato")) return "Zomato";
+  if (lower.includes("swiggy")) return "Swiggy";
+  return "Other";
+}
+
 export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
@@ -181,7 +193,24 @@ export default function App() {
     ConsentDecisionRecordEntry[]
   >([]);
   const [agentLogs, setAgentLogs] = useState<AgentExecutionLogEntry[]>([]);
-  const [usageMetrics, setUsageMetrics] = useState<UsageMetricEntry[]>([]);
+  const [firestoreUsageMetrics, setFirestoreUsageMetrics] = useState<
+    UsageMetricEntry[]
+  >([]);
+  const [serverUsageMetrics, setServerUsageMetrics] = useState<
+    UsageMetricEntry[]
+  >([]);
+  const usageMetrics = useMemo(() => {
+    const merged = new Map<string, UsageMetricEntry>();
+    for (const item of serverUsageMetrics) {
+      merged.set(item.id, item);
+    }
+    for (const item of firestoreUsageMetrics) {
+      merged.set(item.id, item);
+    }
+    return Array.from(merged.values()).sort(
+      (a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)
+    );
+  }, [firestoreUsageMetrics, serverUsageMetrics]);
 
   const [policies, setPolicies] = useState<PolicyRule[]>([]);
   const [blockedSenders, setBlockedSenders] = useState<string[]>([]);
@@ -226,6 +255,7 @@ export default function App() {
   const lastConsentPlatformRef = useRef<DeliveryPlatform | null>(null);
   const callStatusRef = useRef<string>("idle");
   const hiddenOrderIdsRef = useRef<Set<string>>(new Set());
+  const inFlightOrderActionsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     ordersRef.current = orders;
@@ -271,6 +301,33 @@ export default function App() {
     }
   }, [activeTab]);
 
+  const upsertServerUsageMetric = useCallback(
+    (metric: UsageMetricEntry | undefined) => {
+      if (!metric || !metric.id) return;
+      setServerUsageMetrics((prev) => [
+        metric,
+        ...prev.filter((item) => item.id !== metric.id),
+      ]);
+    },
+    []
+  );
+
+  const refreshServerUsageMetrics = useCallback(async () => {
+    if (!firebaseUidRef.current) return;
+    try {
+      const rows = await fetchServerUsageMetrics();
+      setServerUsageMetrics(rows);
+    } catch (err) {
+      console.warn("Unable to load server usage metrics:", err);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "economics" && firebaseUser) {
+      void refreshServerUsageMetrics();
+    }
+  }, [activeTab, firebaseUser, refreshServerUsageMetrics]);
+
   // Subscribe to Firebase Authentication & Cloud Firestore collections
   useEffect(() => {
     let unsubCollections: (() => void) | null = null;
@@ -291,7 +348,8 @@ export default function App() {
         setIncidents([]);
         setConsentDecisions([]);
         setAgentLogs([]);
-        setUsageMetrics([]);
+        setFirestoreUsageMetrics([]);
+        setServerUsageMetrics([]);
         setPolicies([]);
         setBlockedSenders([]);
         setPersistedGovernanceRole("guardian");
@@ -330,17 +388,26 @@ export default function App() {
             ]),
           onConsentDecisions: (rows) => setConsentDecisions(rows),
           onAgentLogs: (rows) => setAgentLogs(rows),
-          onUsageMetrics: (rows) => setUsageMetrics(rows),
+          onUsageMetrics: (rows) => setFirestoreUsageMetrics(rows),
           onUserGovernanceUpdate: (patch) => {
             setPersistedGovernanceRole(patch.governanceRole);
             setGovernanceRole(patch.governanceRole);
             setEmergencyStop(patch.emergencyStop);
             setConsentPreferences(patch.consentPreferences);
+            if (patch.setupCompleted !== undefined) {
+              setHasCompletedSetup(patch.setupCompleted);
+            }
             setResidentProfile((prev) => ({
               ...prev,
               governanceRole: patch.governanceRole,
               emergencyStop: patch.emergencyStop,
               consentPreferences: patch.consentPreferences,
+              residentName: patch.residentName ?? prev.residentName,
+              phoneNumber: patch.phoneNumber ?? prev.phoneNumber,
+              emergencyContactName:
+                patch.emergencyContactName ?? prev.emergencyContactName,
+              emergencyContactPhone:
+                patch.emergencyContactPhone ?? prev.emergencyContactPhone,
               preferredLanguage:
                 patch.preferredLanguage ?? prev.preferredLanguage,
               trustedSenders: patch.trustedSenders ?? prev.trustedSenders,
@@ -355,6 +422,7 @@ export default function App() {
             setAddressLock(patch.addressLock);
           },
         });
+        void refreshServerUsageMetrics();
       } catch (err) {
         console.error("Failed to initialize Firestore state:", err);
         setAuthError(
@@ -626,9 +694,15 @@ export default function App() {
         );
         return;
       }
-      if (isTerminalStatus(order.status)) return;
+      if (
+        isTerminalStatus(order.status) ||
+        inFlightOrderActionsRef.current.has(order.id)
+      ) {
+        return;
+      }
 
       const uid = firebaseUidRef.current;
+      inFlightOrderActionsRef.current.add(order.id);
       setSavingGovernance(true);
       try {
         const agentRes = await confirmDeliveryDecision({
@@ -651,32 +725,39 @@ export default function App() {
           },
         });
 
+        upsertServerUsageMetric(agentRes.usageMetric);
         setIntegrationSnapshot((prev) => ({
           ...prev,
           agentResponse: agentRes,
         }));
 
+        const latestOrder = ordersRef.current.find((o) => o.id === order.id);
+        if (latestOrder && isTerminalStatus(latestOrder.status)) {
+          return;
+        }
+
         const nextStatus: OrderStatus =
           decision === "approve" ? "Approved" : "Rejected";
-        const nextPlatformStatus =
+        const nextPlatformStatus: "released" | "cancelled" =
           decision === "approve" ? "released" : "cancelled";
 
         recordDecisionTiming();
         sentWebhookOrderIdsRef.current.add(order.id);
 
-        setOrders((prev) =>
-          prev.map((o) =>
+        const applyDecision = (list: DeliveryOrder[]) =>
+          list.map((o) =>
             o.id === order.id
               ? {
                   ...o,
                   status: nextStatus,
                   platformStatus: nextPlatformStatus,
-                  confirmationState: "confirmed",
+                  confirmationState: "confirmed" as const,
                   holdExpiresAt: null,
                 }
               : o
-          )
-        );
+          );
+        ordersRef.current = applyDecision(ordersRef.current);
+        setOrders((prev) => applyDecision(prev));
 
         if (uid && order.firestoreId) {
           await updateDeliveryEventInFirestore(order, {
@@ -715,6 +796,7 @@ export default function App() {
           `Failed saving ${decision} confirmation for ${order.id}`
         );
       } finally {
+        inFlightOrderActionsRef.current.delete(order.id);
         setSavingGovernance(false);
       }
     },
@@ -809,15 +891,75 @@ export default function App() {
             void handleConfirmOrderDecision(matched, "reject", "voice", reason);
           } else if (orderRef) {
             recordDecisionTiming();
-            void dispatchPlatformWebhook(orderRef, "reject");
+            const inferredPlatform = inferDeliveryPlatform(
+              `${orderRef} ${reason}`
+            );
+            const newOrderId = `ORD-${4800 + ++orderSeqRef.current}`;
+            const timeLabel = new Date().toLocaleTimeString("en-IN", {
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+            const reportedOrder: DeliveryOrder = {
+              id: newOrderId,
+              platform: inferredPlatform,
+              providerMode: "simulated",
+              store: orderRef.slice(0, 80) || `${inferredPlatform} Doorstep`,
+              sender: "Unwanted Delivery Report",
+              item: orderRef.slice(0, 120) || "Unwanted parcel reported by voice",
+              amount: 0,
+              paymentType: "COD",
+              time: timeLabel,
+              eta: "At doorstep",
+              status: "Rejected",
+              platformStatus: "cancelled",
+              consentDecision: "block",
+              riskLevel: "High",
+              riskReason: reason.slice(0, 240),
+              confirmationState: "confirmed",
+              holdExpiresAt: null,
+            };
+            if (uid) {
+              void createDeliveryEventInFirestore(uid, reportedOrder)
+                .then((savedId) => {
+                  const persisted: DeliveryOrder = {
+                    ...reportedOrder,
+                    firestoreId: savedId,
+                  };
+                  const nextList = [persisted, ...ordersRef.current];
+                  ordersRef.current = nextList;
+                  setOrders((prev) =>
+                    prev.some((o) => o.firestoreId === savedId || o.id === persisted.id)
+                      ? prev
+                      : [persisted, ...prev]
+                  );
+                  return recordConsentDecisionInFirestore(uid, {
+                    deliveryEventId: savedId,
+                    orderId: persisted.id,
+                    decision: "reject",
+                    channel: "voice",
+                    explicitConfirmation: true,
+                    reason,
+                    platformConfirmed: false,
+                    providerMode: "simulated",
+                  });
+                })
+                .catch((e) =>
+                  reportFirestoreWriteError(
+                    e,
+                    `Failed recording unwanted delivery ${newOrderId}`
+                  )
+                );
+            } else {
+              ordersRef.current = [reportedOrder, ...ordersRef.current];
+              setOrders((prev) => [reportedOrder, ...prev]);
+            }
+            void dispatchPlatformWebhook(newOrderId, "reject");
             appendIncident({
-              orderId: orderRef,
-              platform: matched?.platform ?? "System",
+              orderId: newOrderId,
+              platform: inferredPlatform,
               action: "Order Rejected",
               reason,
-              evidence:
-                buildOrderEvidence(matched) ??
-                `Unwanted delivery report: ${orderRef}`,
+              evidence: `Unwanted delivery report: ${orderRef}`,
             });
           }
           break;
@@ -842,20 +984,26 @@ export default function App() {
             addressLockRef.current
           );
 
-          if (matched && !isTerminalStatus(matched.status)) {
-            setOrders((prev) =>
-              prev.map((o) =>
+          if (
+            matched &&
+            !isTerminalStatus(matched.status) &&
+            !inFlightOrderActionsRef.current.has(matched.id)
+          ) {
+            inFlightOrderActionsRef.current.add(matched.id);
+            const applyBlock = (list: DeliveryOrder[]) =>
+              list.map((o) =>
                 o.id === matched.id
                   ? {
                       ...o,
-                      status: "Sender Blocked",
-                      platformStatus: "cancelled",
-                      confirmationState: "confirmed",
+                      status: "Sender Blocked" as const,
+                      platformStatus: "cancelled" as const,
+                      confirmationState: "confirmed" as const,
                       holdExpiresAt: null,
                     }
                   : o
-              )
-            );
+              );
+            ordersRef.current = applyBlock(ordersRef.current);
+            setOrders((prev) => applyBlock(prev));
             if (uid && matched.firestoreId) {
               void updateDeliveryEventInFirestore(matched, {
                 status: "Sender Blocked",
@@ -880,7 +1028,12 @@ export default function App() {
                     e,
                     `Failed saving sender block for ${matched.id}`
                   )
-                );
+                )
+                .finally(() => {
+                  inFlightOrderActionsRef.current.delete(matched.id);
+                });
+            } else {
+              inFlightOrderActionsRef.current.delete(matched.id);
             }
             if (!sentWebhookOrderIdsRef.current.has(matched.id)) {
               sentWebhookOrderIdsRef.current.add(matched.id);
@@ -1006,6 +1159,10 @@ export default function App() {
           });
           break;
         }
+        case "end_call": {
+          // Automatic call termination is handled gracefully in useLiveCall + server.ts.
+          break;
+        }
       }
     },
     [
@@ -1019,9 +1176,17 @@ export default function App() {
     ]
   );
 
-  const handleVoiceCallEnded = useCallback((_summary: CallUsageSummary) => {
-    // Voice call telemetry is read-only from Firestore usageMetrics / agentExecutionLogs.
-  }, []);
+  const handleVoiceCallEnded = useCallback(
+    (summary: CallUsageSummary) => {
+      if (summary.estimatedCostUsd > 0) {
+        setLastCallCostUsd(summary.estimatedCostUsd);
+      }
+      window.setTimeout(() => {
+        void refreshServerUsageMetrics();
+      }, 400);
+    },
+    [refreshServerUsageMetrics]
+  );
 
   const {
     status,
@@ -1047,6 +1212,7 @@ export default function App() {
   } = useLiveCall({
     onToolCall: handleToolCall,
     onCallEnded: handleVoiceCallEnded,
+    onUsageMetric: upsertServerUsageMetric,
   });
 
   useEffect(() => {
@@ -1057,17 +1223,42 @@ export default function App() {
     activeOrderRef.current = activeOrder;
   }, [activeOrder]);
 
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const voiceCardRef = useRef<HTMLDivElement | null>(null);
+  const prevCallStatusRef = useRef<string>("idle");
 
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const el = transcriptScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [transcript]);
 
   useEffect(() => {
-    if (status === "active") {
-      setLastCallCostUsd(elapsedSeconds * LIVE_COST_PER_SECOND_USD);
+    const prev = prevCallStatusRef.current;
+    prevCallStatusRef.current = status;
+    if (
+      prev === "idle" &&
+      (status === "connecting" || status === "active") &&
+      activeTab === "guardian"
+    ) {
+      voiceCardRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
     }
-  }, [elapsedSeconds, status]);
+  }, [activeTab, status]);
+
+  useEffect(() => {
+    if (status === "active") {
+      const audioCostUsd =
+        voiceInputSeconds * LIVE_AUDIO_INPUT_PRICE +
+        voiceOutputSeconds * LIVE_AUDIO_OUTPUT_PRICE;
+      setLastCallCostUsd(
+        audioCostUsd > 0 ? audioCostUsd : elapsedSeconds * LIVE_AUDIO_INPUT_PRICE
+      );
+    }
+  }, [elapsedSeconds, status, voiceInputSeconds, voiceOutputSeconds]);
 
   // Auto-cancel countdown timer for orders marked "Held, waiting for resident"
   const hasHeldOrders = useMemo(
@@ -1312,6 +1503,7 @@ export default function App() {
         ]);
 
         lastConsentPlatformRef.current = null;
+        upsertServerUsageMetric(agentResult.usageMetric);
         setIntegrationSnapshot((prev) => ({
           ...prev,
           consentRequest,
@@ -2022,17 +2214,38 @@ export default function App() {
                 <div className="text-xs font-medium text-slate-500">
                   Est. cost per voice call
                 </div>
-                <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
-                  ${lastCallCostUsd.toFixed(4)}
-                  <span className="text-xs font-normal text-slate-400 ml-1.5">
-                    (~$0.032/min)
-                  </span>
-                </div>
+                {(() => {
+                  const latestVoiceMetric = usageMetrics.find(
+                    (m) => m.type === "voice"
+                  );
+                  const displayCostUsd =
+                    status === "active" || lastCallCostUsd > 0
+                      ? lastCallCostUsd
+                      : (latestVoiceMetric?.estimatedCostUsd ?? 0);
+                  const displayCostInr = displayCostUsd * USD_TO_INR;
+                  return (
+                    <div className="mt-1 font-[family-name:var(--font-mono)] text-xl sm:text-2xl font-semibold text-slate-900 tabular-nums">
+                      ₹{displayCostInr.toFixed(2)}
+                      <span className="text-xs font-normal text-slate-400 ml-1.5">
+                        (${displayCostUsd.toFixed(4)})
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             </section>
 
             <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <div className="lg:col-span-5 w-full bg-white border border-slate-200/90 rounded-2xl shadow-sm p-6 sm:p-8 flex flex-col items-center text-center">
+              <div
+                ref={voiceCardRef}
+                className={`lg:col-span-5 lg:sticky lg:top-6 scroll-mt-6 w-full bg-white rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center transition-all duration-200 ${
+                  isCallActive && agentSpeaking
+                    ? "border border-[#0D6E52]/60 ring-2 ring-[#0D6E52]/20 shadow-md"
+                    : isCallActive
+                      ? "border border-emerald-300 shadow-md"
+                      : "border border-slate-200/90 shadow-sm"
+                }`}
+              >
                 <div className="w-full flex items-center justify-between text-xs text-slate-500 pb-4 mb-5 border-b border-slate-100">
                   <span>Voice guardian</span>
                   <span className="font-[family-name:var(--font-mono)] tabular-nums text-slate-700">
@@ -2255,7 +2468,10 @@ export default function App() {
                     <h2 className="text-xs font-medium text-slate-500 mb-3">
                       Live conversation
                     </h2>
-                    <div className="max-h-48 overflow-y-auto space-y-3 pr-1">
+                    <div
+                      ref={transcriptScrollRef}
+                      className="max-h-48 overflow-y-auto space-y-3 pr-1"
+                    >
                       {transcript.map((entry) => (
                         <div key={entry.id} className="text-sm leading-relaxed">
                           <span
@@ -2272,7 +2488,6 @@ export default function App() {
                           <span className="text-slate-700">{entry.text}</span>
                         </div>
                       ))}
-                      <div ref={transcriptEndRef} />
                     </div>
                   </div>
                 )}
@@ -2288,6 +2503,7 @@ export default function App() {
                   autoCancelEnabled={residentProfile.rules.autoCancelOnTimeout}
                   nowMs={nowMs}
                   canAct={canMutate}
+                  actionInFlight={savingGovernance}
                   onReviewRiskyOrder={handleReviewRiskyOrder}
                   onConfirmOrderDecision={(order, decision) =>
                     void handleConfirmOrderDecision(
@@ -2297,10 +2513,7 @@ export default function App() {
                     )
                   }
                   onRetryRiskAnalysis={() => {
-                    if (
-                      ordersRef.current.length === 0 &&
-                      lastConsentPlatformRef.current
-                    ) {
+                    if (lastConsentPlatformRef.current) {
                       void handleSimulateOrder(lastConsentPlatformRef.current);
                     } else {
                       void runRiskAnalysis();

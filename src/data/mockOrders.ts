@@ -220,6 +220,7 @@ export interface UsageMetricEntry {
   estimatedCostInr: number;
   orderId: string;
   createdAtLabel: string;
+  createdAtMs?: number;
 }
 
 export const DEFAULT_CONSENT_PREFERENCES: ConsentPreferences = {

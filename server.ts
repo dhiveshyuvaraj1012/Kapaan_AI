@@ -107,6 +107,33 @@ interface AgentStepLog {
   simulatedPlatform: boolean;
 }
 
+interface UsageMetricDto {
+  id: string;
+  callId?: string;
+  type: "voice" | "agent";
+  category:
+    | "voice_call"
+    | "agent_workflow"
+    | "consent_check"
+    | "risk_scoring"
+    | "firestore_op";
+  modelName: string;
+  promptTokens: number;
+  outputTokens: number;
+  tokens: number;
+  duration: number;
+  voiceInputSeconds: number;
+  voiceOutputSeconds: number;
+  bargeInCount: number;
+  backendOpsCount: number;
+  latencyMs?: number;
+  estimatedCostUsd: number;
+  estimatedCostInr: number;
+  orderId: string;
+  createdAtLabel: string;
+  createdAtMs?: number;
+}
+
 interface InitPayload {
   focusedOrder?: OrderPayload | null;
   reportUnwantedMode?: boolean;
@@ -262,6 +289,21 @@ const LIVE_TOOLS: FunctionDeclaration[] = [
         },
       },
       required: ["action", "reason"],
+    },
+  },
+  {
+    name: "end_call",
+    description:
+      "End and disconnect the current phone call automatically once the verification, action, or report is complete, or when the resident says goodbye or asks to hang up.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reason: {
+          type: Type.STRING,
+          description: "Concise reason the call is ending.",
+        },
+      },
+      required: ["reason"],
     },
   },
 ];
@@ -506,7 +548,7 @@ TOOL / FUNCTION CALLING RULES:
   - Lock the address -> call lock_address
   - Alert the emergency contact -> call alert_contact
   - Log an incident -> call log_incident
-- After receiving the tool response, confirm the completed action out loud briefly and warmly in the user's language.
+- AUTO-END CALL WHEN FINISHED (CRITICAL): Once the order verification, report, or requested action is complete and you have given your brief 1-sentence confirmation—or as soon as the resident says goodbye ("bye", "thank you", "that's all", "seri podhum", "hang up", "cut the call")—call end_call immediately so the call ends automatically without lingering open. Do NOT ask open-ended follow-up questions after an order decision is confirmed unless the resident asks a question first.
 
 NATIVE LANGUAGE, ACCENT & BARGE-IN MATCHING (CRITICAL):
 - Open in ${preferredLanguage}, and immediately adapt to whichever language or mix (English, Tamil, Tanglish) the resident uses on every turn:
@@ -577,10 +619,10 @@ function getLiveModelName(): string {
       "gemini-live-2.5-flash-native-audio"
     );
   }
-  return "gemini-3.8-live";
+  return "gemini-4-live";
 }
 
-function createStandardGenAIClient(): GoogleGenAI {
+function buildStandardGenAIClient(): GoogleGenAI {
   const vertex = getVertexConfig();
   if (vertex.enabled) {
     return new GoogleGenAI({
@@ -604,7 +646,7 @@ function createStandardGenAIClient(): GoogleGenAI {
   });
 }
 
-function createLiveGenAIClient(): GoogleGenAI {
+function buildLiveGenAIClient(): GoogleGenAI {
   const vertex = getVertexConfig();
   if (vertex.enabled) {
     return new GoogleGenAI({
@@ -627,6 +669,21 @@ function createLiveGenAIClient(): GoogleGenAI {
       },
     },
   });
+}
+
+const aiClient: GoogleGenAI | null = isGeminiConfigured()
+  ? buildStandardGenAIClient()
+  : null;
+const liveAiClient: GoogleGenAI | null = isGeminiConfigured()
+  ? buildLiveGenAIClient()
+  : null;
+
+function createStandardGenAIClient(): GoogleGenAI {
+  return aiClient ?? buildStandardGenAIClient();
+}
+
+function createLiveGenAIClient(): GoogleGenAI {
+  return liveAiClient ?? buildLiveGenAIClient();
 }
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -1516,28 +1573,42 @@ function initFirebaseAdmin(): {
     initializeApp({ projectId: FIREBASE_ADMIN_PROJECT_ID });
 
   let previewAuthApp: App | null = null;
-  const isLocalPreview =
-    process.env.NODE_ENV !== "production" &&
-    !process.env.VITE_FIREBASE_PROJECT_ID?.trim() &&
-    !process.env.GOOGLE_CLOUD_PROJECT?.trim();
-  if (isLocalPreview) {
-    try {
-      const cfgPath = path.resolve(process.cwd(), "firebase-applet-config.json");
-      if (fs.existsSync(cfgPath)) {
-        const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
-          projectId?: string;
-        };
-        const previewId = cfg.projectId?.trim();
-        if (
-          previewId &&
-          previewId !== "remixed-project-id" &&
-          previewId !== FIREBASE_ADMIN_PROJECT_ID
-        ) {
-          previewAuthApp =
-            getApps().find((a) => a.name === "aistudio-preview") ??
-            initializeApp({ projectId: previewId }, "aistudio-preview");
-        }
+  let appletProjectId = process.env.VITE_FIREBASE_PROJECT_ID?.trim() || "";
+  let appletDbId = process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID?.trim() || "";
+
+  try {
+    const cfgPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      const cfgProject = cfg.projectId?.trim() || "";
+      const cfgDbId = cfg.firestoreDatabaseId?.trim() || "";
+      if (
+        !appletProjectId &&
+        cfgProject &&
+        cfgProject !== "remixed-project-id"
+      ) {
+        appletProjectId = cfgProject;
       }
+      if (
+        !appletDbId &&
+        cfgDbId &&
+        cfgDbId !== "remixed-firestore-database-id"
+      ) {
+        appletDbId = cfgDbId;
+      }
+    }
+  } catch {
+    // Ignore missing or unreadable applet config.
+  }
+
+  if (appletProjectId && appletProjectId !== FIREBASE_ADMIN_PROJECT_ID) {
+    try {
+      previewAuthApp =
+        getApps().find((a) => a.name === "aistudio-preview") ??
+        initializeApp({ projectId: appletProjectId }, "aistudio-preview");
     } catch {
       previewAuthApp = null;
     }
@@ -1545,11 +1616,11 @@ function initFirebaseAdmin(): {
 
   let adminDb: Firestore | null = null;
   try {
-    const dbId = process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID?.trim();
+    const dbTargetApp = previewAuthApp ?? adminApp;
     adminDb =
-      dbId && dbId !== "(default)"
-        ? getFirestore(adminApp, dbId)
-        : getFirestore(adminApp);
+      appletDbId && appletDbId !== "(default)"
+        ? getFirestore(dbTargetApp, appletDbId)
+        : getFirestore(dbTargetApp);
   } catch (err) {
     console.warn(
       "Firebase Admin Firestore unavailable (writes skipped):",
@@ -1566,6 +1637,25 @@ const {
   previewAuthApp: firebasePreviewAuthApp,
   adminDb: firebaseAdminDb,
 } = initFirebaseAdmin();
+
+const serverUsageMetricsByUser = new Map<string, UsageMetricDto[]>();
+
+function recordServerUsageMetric(userId: string, metric: UsageMetricDto): void {
+  const existing = serverUsageMetricsByUser.get(userId) ?? [];
+  const next = [
+    metric,
+    ...existing.filter((item) => item.id !== metric.id),
+  ].slice(0, 100);
+  serverUsageMetricsByUser.set(userId, next);
+}
+
+function formatCurrentTimeLabel(): string {
+  return new Date().toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 async function verifyFirebaseIdToken(token: string): Promise<DecodedIdToken> {
   try {
@@ -1654,8 +1744,37 @@ async function persistAgentWorkflowAudit(params: {
   userId: string;
   orderId: string;
   result: Awaited<ReturnType<typeof runAgentOrchestrator>>;
-}): Promise<void> {
+}): Promise<UsageMetricDto> {
   const { userId, orderId, result } = params;
+  const nowMs = Date.now();
+  const metricId = `agent_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const totalTokens =
+    (result.usage.promptTokens ?? 0) + (result.usage.outputTokens ?? 0);
+  const estimatedCostInr = usdToInr(result.usage.estimatedCostUsd);
+  const durationSec = Number((result.usage.latencyMs / 1000).toFixed(2));
+
+  const metricDto: UsageMetricDto = {
+    id: metricId,
+    type: "agent",
+    category: "agent_workflow",
+    modelName: result.usage.modelName,
+    promptTokens: result.usage.promptTokens,
+    outputTokens: result.usage.outputTokens,
+    tokens: totalTokens,
+    duration: durationSec,
+    voiceInputSeconds: 0,
+    voiceOutputSeconds: 0,
+    bargeInCount: 0,
+    backendOpsCount: result.steps.length + 1,
+    latencyMs: result.usage.latencyMs,
+    estimatedCostUsd: result.usage.estimatedCostUsd,
+    estimatedCostInr,
+    orderId,
+    createdAtLabel: formatCurrentTimeLabel(),
+    createdAtMs: nowMs,
+  };
+  recordServerUsageMetric(userId, metricDto);
+
   await commitAdminWriteSafely(`agentWorkflow:${orderId}`, async (db) => {
     const batch = db.batch();
 
@@ -1690,10 +1809,7 @@ async function persistAgentWorkflowAudit(params: {
       });
     }
 
-    const metricRef = db.collection("usageMetrics").doc();
-    const totalTokens =
-      (result.usage.promptTokens ?? 0) + (result.usage.outputTokens ?? 0);
-    const estimatedCostInr = usdToInr(result.usage.estimatedCostUsd);
+    const metricRef = db.collection("usageMetrics").doc(metricId);
     batch.set(metricRef, {
       userId,
       orderId,
@@ -1708,7 +1824,7 @@ async function persistAgentWorkflowAudit(params: {
       voiceOutputSeconds: 0,
       inputAudioSeconds: 0,
       outputAudioSeconds: 0,
-      duration: Number((result.usage.latencyMs / 1000).toFixed(2)),
+      duration: durationSec,
       bargeInCount: 0,
       backendOpsCount: result.steps.length + 1,
       latencyMs: result.usage.latencyMs,
@@ -1724,6 +1840,8 @@ async function persistAgentWorkflowAudit(params: {
 
     await batch.commit();
   });
+
+  return metricDto;
 }
 
 async function persistLiveCallUsageMetric(params: {
@@ -1743,7 +1861,7 @@ async function persistLiveCallUsageMetric(params: {
   textOutputTokens: number;
   bargeInCount: number;
   toolCallsCount: number;
-}): Promise<void> {
+}): Promise<UsageMetricDto> {
   const roundedInputSec = Number(params.inputAudioSeconds.toFixed(2));
   const roundedOutputSec = Number(params.outputAudioSeconds.toFixed(2));
   const resolvedTotalTokens =
@@ -1759,6 +1877,28 @@ async function persistLiveCallUsageMetric(params: {
     fallbackOutputTokens: params.outputTokens,
   });
   const estimatedCostInr = usdToInr(estimatedCostUsd);
+
+  const metricDto: UsageMetricDto = {
+    id: params.callId,
+    callId: params.callId,
+    type: "voice",
+    category: "voice_call",
+    modelName: params.modelName,
+    promptTokens: params.promptTokens,
+    outputTokens: params.outputTokens,
+    tokens: resolvedTotalTokens,
+    duration: params.durationSeconds,
+    voiceInputSeconds: roundedInputSec,
+    voiceOutputSeconds: roundedOutputSec,
+    bargeInCount: params.bargeInCount,
+    backendOpsCount: 1 + params.toolCallsCount * 2,
+    estimatedCostUsd,
+    estimatedCostInr,
+    orderId: params.orderId,
+    createdAtLabel: formatCurrentTimeLabel(),
+    createdAtMs: params.endedAtMs,
+  };
+  recordServerUsageMetric(params.userId, metricDto);
 
   await commitAdminWriteSafely(`voiceUsage:${params.callId}`, async (db) => {
     const metricRef = db.collection("usageMetrics").doc(params.callId);
@@ -1793,6 +1933,8 @@ async function persistLiveCallUsageMetric(params: {
       createdAt: FieldValue.serverTimestamp(),
     });
   });
+
+  return metricDto;
 }
 
 function formatVoiceToolAction(
@@ -1814,6 +1956,8 @@ function formatVoiceToolAction(
       return "Emergency Alert Sent via Voice";
     case "log_incident":
       return String(args.action ?? "Voice Incident Logged").slice(0, 100);
+    case "end_call":
+      return "Call Ended via Voice";
     default:
       return toolName.slice(0, 100);
   }
@@ -2285,41 +2429,47 @@ Return strict JSON with:
       return;
     }
 
-    const ai = createStandardGenAIClient();
-    const result = await runAgentOrchestrator({
-      ai,
-      order,
-      residentProfile: (req.body?.residentProfile ??
-        {}) as ResidentProfilePayload,
-      policies: Array.isArray(req.body?.policies)
-        ? (req.body.policies as Array<{ rule: string }>)
-        : [],
-      blockedSenders: Array.isArray(req.body?.blockedSenders)
-        ? (req.body.blockedSenders as string[])
-        : [],
-      addressLock: (req.body?.addressLock ?? { locked: false }) as {
-        locked?: boolean;
-        hours?: number | null;
-        reason?: string | null;
-      },
-      recentOrders: Array.isArray(req.body?.recentOrders)
-        ? (req.body.recentOrders as OrderPayload[])
-        : [],
-      governance: (req.body?.governance ?? {}) as GovernancePayload,
-      explicitConfirmation: req.body?.explicitConfirmation as
-        | ExplicitConfirmationPayload
-        | undefined,
-    });
-
-    if (req.firebaseUser?.uid) {
-      await persistAgentWorkflowAudit({
-        userId: req.firebaseUser.uid,
-        orderId: order.id,
-        result,
+    try {
+      const ai = createStandardGenAIClient();
+      const result = await runAgentOrchestrator({
+        ai,
+        order,
+        residentProfile: (req.body?.residentProfile ??
+          {}) as ResidentProfilePayload,
+        policies: Array.isArray(req.body?.policies)
+          ? (req.body.policies as Array<{ rule: string }>)
+          : [],
+        blockedSenders: Array.isArray(req.body?.blockedSenders)
+          ? (req.body.blockedSenders as string[])
+          : [],
+        addressLock: (req.body?.addressLock ?? { locked: false }) as {
+          locked?: boolean;
+          hours?: number | null;
+          reason?: string | null;
+        },
+        recentOrders: Array.isArray(req.body?.recentOrders)
+          ? (req.body.recentOrders as OrderPayload[])
+          : [],
+        governance: (req.body?.governance ?? {}) as GovernancePayload,
+        explicitConfirmation: req.body?.explicitConfirmation as
+          | ExplicitConfirmationPayload
+          | undefined,
       });
-    }
 
-    res.json(result);
+      let usageMetric: UsageMetricDto | undefined;
+      if (req.firebaseUser?.uid) {
+        usageMetric = await persistAgentWorkflowAudit({
+          userId: req.firebaseUser.uid,
+          orderId: order.id,
+          result,
+        });
+      }
+
+      res.json({ ...result, usageMetric });
+    } catch (err) {
+      console.error("Agent workflow error (/api/agent/process):", extractErrorDetails(err));
+      res.status(500).json({ error: formatGeminiError(err) });
+    }
   });
 
   app.post("/api/agent/confirm", async (req: AuthenticatedRequest, res) => {
@@ -2348,39 +2498,145 @@ Return strict JSON with:
       return;
     }
 
-    const ai = createStandardGenAIClient();
-    const result = await runAgentOrchestrator({
-      ai,
-      order,
-      residentProfile: (req.body?.residentProfile ??
-        {}) as ResidentProfilePayload,
-      policies: Array.isArray(req.body?.policies)
-        ? (req.body.policies as Array<{ rule: string }>)
-        : [],
-      blockedSenders: Array.isArray(req.body?.blockedSenders)
-        ? (req.body.blockedSenders as string[])
-        : [],
-      addressLock: (req.body?.addressLock ?? { locked: false }) as {
-        locked?: boolean;
-        hours?: number | null;
-        reason?: string | null;
-      },
-      recentOrders: Array.isArray(req.body?.recentOrders)
-        ? (req.body.recentOrders as OrderPayload[])
-        : [],
-      governance: (req.body?.governance ?? {}) as GovernancePayload,
-      explicitConfirmation,
-    });
-
-    if (req.firebaseUser?.uid) {
-      await persistAgentWorkflowAudit({
-        userId: req.firebaseUser.uid,
-        orderId: order.id,
-        result,
+    try {
+      const ai = createStandardGenAIClient();
+      const result = await runAgentOrchestrator({
+        ai,
+        order,
+        residentProfile: (req.body?.residentProfile ??
+          {}) as ResidentProfilePayload,
+        policies: Array.isArray(req.body?.policies)
+          ? (req.body.policies as Array<{ rule: string }>)
+          : [],
+        blockedSenders: Array.isArray(req.body?.blockedSenders)
+          ? (req.body.blockedSenders as string[])
+          : [],
+        addressLock: (req.body?.addressLock ?? { locked: false }) as {
+          locked?: boolean;
+          hours?: number | null;
+          reason?: string | null;
+        },
+        recentOrders: Array.isArray(req.body?.recentOrders)
+          ? (req.body.recentOrders as OrderPayload[])
+          : [],
+        governance: (req.body?.governance ?? {}) as GovernancePayload,
+        explicitConfirmation,
       });
+
+      let usageMetric: UsageMetricDto | undefined;
+      if (req.firebaseUser?.uid) {
+        usageMetric = await persistAgentWorkflowAudit({
+          userId: req.firebaseUser.uid,
+          orderId: order.id,
+          result,
+        });
+      }
+
+      res.json({ ...result, usageMetric });
+    } catch (err) {
+      console.error("Agent confirmation error (/api/agent/confirm):", extractErrorDetails(err));
+      res.status(500).json({ error: formatGeminiError(err) });
+    }
+  });
+
+  app.get("/api/usage-metrics", async (req: AuthenticatedRequest, res) => {
+    const uid = req.firebaseUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
     }
 
-    res.json(result);
+    const merged = new Map<string, UsageMetricDto>();
+    for (const item of serverUsageMetricsByUser.get(uid) ?? []) {
+      merged.set(item.id, item);
+    }
+
+    if (firebaseAdminDb) {
+      try {
+        const snap = await Promise.race([
+          firebaseAdminDb
+            .collection("usageMetrics")
+            .where("userId", "==", uid)
+            .limit(100)
+            .get(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("ADMIN_READ_TIMEOUT")), 3500)
+          ),
+        ]);
+        for (const docSnap of snap.docs) {
+          const d = docSnap.data() as Record<string, unknown>;
+          const tsObj = (d.createdAt ?? d.timestamp) as
+            | { toMillis?: () => number }
+            | undefined;
+          const createdMs =
+            typeof tsObj?.toMillis === "function"
+              ? tsObj.toMillis()
+              : Date.now();
+          const promptTok = Number(d.promptTokens ?? 0);
+          const outputTok = Number(d.outputTokens ?? 0);
+          const costUsd = Number(
+            d.estimatedCostUsd ?? d.costUsd ?? d.cost ?? 0
+          );
+          const costInr =
+            typeof d.estimatedCostInr === "number"
+              ? d.estimatedCostInr
+              : typeof d.costInr === "number"
+                ? d.costInr
+                : usdToInr(costUsd);
+          const voiceIn = Number(
+            d.voiceInputSeconds ?? d.inputAudioSeconds ?? 0
+          );
+          const voiceOut = Number(
+            d.voiceOutputSeconds ?? d.outputAudioSeconds ?? 0
+          );
+          const resolvedType =
+            d.type === "voice" || d.category === "voice_call"
+              ? "voice"
+              : "agent";
+          merged.set(docSnap.id, {
+            id: docSnap.id,
+            callId: typeof d.callId === "string" ? d.callId : undefined,
+            type: resolvedType,
+            category:
+              d.category === "voice_call" || d.category === "agent_workflow"
+                ? d.category
+                : resolvedType === "voice"
+                  ? "voice_call"
+                  : "agent_workflow",
+            modelName: String(d.modelName ?? d.model ?? ""),
+            promptTokens: promptTok,
+            outputTokens: outputTok,
+            tokens: Number(d.tokens ?? promptTok + outputTok),
+            duration: Number(d.duration ?? d.durationSeconds ?? 0),
+            voiceInputSeconds: voiceIn,
+            voiceOutputSeconds: voiceOut,
+            bargeInCount: Number(d.bargeInCount ?? 0),
+            backendOpsCount: Number(d.backendOpsCount ?? 0),
+            latencyMs:
+              typeof d.latencyMs === "number" ? d.latencyMs : undefined,
+            estimatedCostUsd: costUsd,
+            estimatedCostInr: costInr,
+            orderId: String(d.orderId ?? ""),
+            createdAtLabel: new Date(createdMs).toLocaleTimeString("en-IN", {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            }),
+            createdAtMs: createdMs,
+          });
+        }
+      } catch (err) {
+        console.warn(
+          "Firestore Admin usageMetrics read warning (using server cache):",
+          extractErrorDetails(err)
+        );
+      }
+    }
+
+    const sorted = Array.from(merged.values()).sort(
+      (a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)
+    );
+    res.json({ metrics: sorted });
   });
 
   app.post("/api/platform-webhook", (req, res) => {
@@ -2416,9 +2672,19 @@ Return strict JSON with:
     });
   });
 
-  const wss = new WebSocketServer({
-    server,
-    path: "/api/live",
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (pathname === "/api/live") {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit("connection", ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
   });
 
   wss.on("connection", (clientWs: WebSocket) => {
@@ -2456,9 +2722,24 @@ Return strict JSON with:
     let voiceToolCallsCount = 0;
     let activeInitPayload: InitPayload | null = null;
     let usageMetricPersisted = false;
+    let endCallRequested = false;
+    let endCallTimer: ReturnType<typeof setTimeout> | null = null;
+    let metricPersistPromise: Promise<void> | null = null;
+    let lastPersistedUsageMetric: UsageMetricDto | null = null;
+    const pendingToolPersistPromises: Array<Promise<void>> = [];
 
-    const cleanup = () => {
-      if (closed) return;
+    const clearEndCallTimer = () => {
+      if (endCallTimer !== null) {
+        clearTimeout(endCallTimer);
+        endCallTimer = null;
+      }
+    };
+
+    const cleanup = (): Promise<void> => {
+      clearEndCallTimer();
+      if (closed) {
+        return metricPersistPromise ?? Promise.resolve();
+      }
       closed = true;
       pendingAudioChunks.length = 0;
       if (liveSession) {
@@ -2482,7 +2763,7 @@ Return strict JSON with:
               ? "Unwanted Report"
               : "Voice Call")
         ).slice(0, 80);
-        void persistLiveCallUsageMetric({
+        const metricPromise = persistLiveCallUsageMetric({
           userId: verifiedUid,
           callId,
           orderId,
@@ -2499,8 +2780,45 @@ Return strict JSON with:
           textOutputTokens,
           bargeInCount,
           toolCallsCount: voiceToolCallsCount,
+        }).then((metric) => {
+          lastPersistedUsageMetric = metric;
         });
+        metricPersistPromise = Promise.allSettled([
+          ...pendingToolPersistPromises,
+          metricPromise,
+        ]).then(() => {});
+        return metricPersistPromise;
       }
+      return Promise.allSettled(pendingToolPersistPromises).then(() => {});
+    };
+
+    const finishCallGracefully = (reason = "call_finished") => {
+      if (closed) return;
+      const persistWait = cleanup();
+      void persistWait.finally(() => {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          if (lastPersistedUsageMetric) {
+            sendJson(clientWs, {
+              type: "usageMetric",
+              metric: lastPersistedUsageMetric,
+            });
+          }
+          sendJson(clientWs, {
+            type: "closed",
+            reason,
+            usageMetric: lastPersistedUsageMetric ?? undefined,
+          });
+          clientWs.close(1000, "Call finished");
+        }
+      });
+    };
+
+    const scheduleFinishCall = (delayMs: number, reason = "call_finished") => {
+      if (closed) return;
+      clearEndCallTimer();
+      endCallTimer = setTimeout(() => {
+        finishCallGracefully(reason);
+      }, delayMs);
     };
 
     const startLiveSession = async (initPayload: InitPayload) => {
@@ -2600,12 +2918,22 @@ Return strict JSON with:
                   });
 
                   if (call.name) {
-                    void persistVoiceToolCall({
+                    const p = persistVoiceToolCall({
                       userId: sessionUserId,
                       toolName: call.name,
                       args,
                       initPayload,
                     });
+                    pendingToolPersistPromises.push(p);
+                  }
+
+                  if (call.name === "end_call") {
+                    endCallRequested = true;
+                    sendJson(clientWs, {
+                      type: "ending",
+                      reason: String(args.reason ?? "Call finished"),
+                    });
+                    scheduleFinishCall(3500, "call_finished");
                   }
 
                   functionResponses.push({
@@ -2660,11 +2988,17 @@ Return strict JSON with:
                     type: "audio",
                     audio: part.inlineData.data,
                   });
+                  if (endCallRequested) {
+                    scheduleFinishCall(2500, "call_finished");
+                  }
                 }
               }
 
               if (serverContent.turnComplete) {
                 sendJson(clientWs, { type: "turnComplete" });
+                if (endCallRequested) {
+                  scheduleFinishCall(500, "call_finished");
+                }
               }
             },
             onerror: (err: unknown) => {
@@ -2700,13 +3034,24 @@ Return strict JSON with:
                   message: `Gemini Live session closed (code ${ev.code}): ${extractErrorDetails({ code: ev.code, reason: ev.reason, wasClean: ev.wasClean })}`,
                 });
               }
-              cleanup();
-              if (clientWs.readyState === WebSocket.OPEN) {
-                if (!hadError) {
-                  sendJson(clientWs, { type: "closed" });
+              const persistWait = cleanup();
+              void persistWait.finally(() => {
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  if (!hadError) {
+                    if (lastPersistedUsageMetric) {
+                      sendJson(clientWs, {
+                        type: "usageMetric",
+                        metric: lastPersistedUsageMetric,
+                      });
+                    }
+                    sendJson(clientWs, {
+                      type: "closed",
+                      usageMetric: lastPersistedUsageMetric ?? undefined,
+                    });
+                  }
+                  clientWs.close();
                 }
-                clientWs.close();
-              }
+              });
             },
           },
         });
@@ -2863,7 +3208,12 @@ Return strict JSON with:
           return;
         }
 
-        if (typeof parsed.audio === "string" && parsed.audio.length > 0) {
+        if (parsed.type === "end_call") {
+          finishCallGracefully("client_ended");
+          return;
+        }
+
+        if (typeof parsed.audio === "string" && parsed.audio.length > 0 && !endCallRequested) {
           if (liveSession) {
             try {
               inputAudioSeconds += pcm16Base64Seconds(parsed.audio, 16000);
@@ -2899,7 +3249,15 @@ Return strict JSON with:
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: {
+          server,
+          path: "/__vite_ws",
+        },
+        allowedHosts: true,
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);

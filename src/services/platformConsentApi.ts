@@ -16,6 +16,7 @@ import {
   type PolicyRule,
   type ResidentProfile,
   type RiskLevel,
+  type UsageMetricEntry,
 } from "../data/mockOrders";
 import { getAuthorizedJsonHeaders } from "./firebaseClient";
 
@@ -71,6 +72,7 @@ export interface AgentWorkflowResponse {
     latencyMs: number;
     estimatedCostUsd: number;
   };
+  usageMetric?: UsageMetricEntry;
 }
 
 export async function checkDelivery(
@@ -194,4 +196,19 @@ export async function sendPlatformWebhook(
       "Recorded in simulated platform adapter (no live merchant API confirmed).",
     timestamp: data.timestamp ?? new Date().toISOString(),
   };
+}
+
+export async function fetchServerUsageMetrics(): Promise<UsageMetricEntry[]> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/usage-metrics", {
+    method: "GET",
+    headers,
+  });
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as { metrics?: UsageMetricEntry[] };
+  return Array.isArray(data.metrics) ? data.metrics : [];
 }

@@ -26,6 +26,7 @@ interface OrdersDashboardProps {
   autoCancelEnabled: boolean;
   nowMs: number;
   canAct?: boolean;
+  actionInFlight?: boolean;
   onReviewRiskyOrder: (order: DeliveryOrder) => void;
   onConfirmOrderDecision?: (
     order: DeliveryOrder,
@@ -228,6 +229,7 @@ export function OrdersDashboard({
   autoCancelEnabled,
   nowMs,
   canAct = true,
+  actionInFlight = false,
   onReviewRiskyOrder,
   onConfirmOrderDecision,
   onRetryRiskAnalysis,
@@ -579,22 +581,24 @@ export function OrdersDashboard({
                           <>
                             <button
                               type="button"
+                              disabled={actionInFlight}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onConfirmOrderDecision(order, "approve");
                               }}
-                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0D6E52] cursor-pointer whitespace-nowrap"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0D6E52] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                               <span>Approve</span>
                             </button>
                             <button
                               type="button"
+                              disabled={actionInFlight}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onConfirmOrderDecision(order, "reject");
                               }}
-                              className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer whitespace-nowrap"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-800 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                             >
                               <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
                               <span>Confirm Reject</span>

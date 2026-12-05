@@ -226,7 +226,7 @@ export function getIntegrationInventory(): IntegrationInventoryItem[] {
     },
     {
       id: "gemini-live",
-      name: "Gemini Live API (gemini-3.8-live)",
+      name: "Gemini Live API (gemini-4-live)",
       category: "Real-Time Voice",
       status: "connected",
       detail:

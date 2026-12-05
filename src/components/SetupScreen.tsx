@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { Plus, ShieldCheck, Trash2 } from "lucide-react";
-import type {
-  PreferredLanguage,
-  ResidentProfile,
+import { AlertCircle, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  FIELD_LIMITS,
+  type PreferredLanguage,
+  type ResidentProfile,
 } from "../data/mockOrders";
 
 interface SetupScreenProps {
@@ -21,10 +22,17 @@ export function SetupScreen({
   const [draft, setDraft] = useState<ResidentProfile>(initialProfile);
   const [newSender, setNewSender] = useState("");
   const [newStore, setNewStore] = useState("");
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   const handleAddSender = () => {
-    const val = newSender.trim();
-    if (!val || draft.trustedSenders.includes(val)) return;
+    const val = newSender.trim().slice(0, 100);
+    if (
+      !val ||
+      draft.trustedSenders.includes(val) ||
+      draft.trustedSenders.length >= FIELD_LIMITS.trustedSendersMax
+    ) {
+      return;
+    }
     setDraft((prev) => ({
       ...prev,
       trustedSenders: [...prev.trustedSenders, val],
@@ -33,13 +41,67 @@ export function SetupScreen({
   };
 
   const handleAddStore = () => {
-    const val = newStore.trim();
-    if (!val || draft.trustedStores.includes(val)) return;
+    const val = newStore.trim().slice(0, 120);
+    if (
+      !val ||
+      draft.trustedStores.includes(val) ||
+      draft.trustedStores.length >= FIELD_LIMITS.trustedStoresMax
+    ) {
+      return;
+    }
     setDraft((prev) => ({
       ...prev,
       trustedStores: [...prev.trustedStores, val],
     }));
     setNewStore("");
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const residentName = draft.residentName.trim();
+    const phoneNumber = draft.phoneNumber.trim();
+    const address = draft.address.trim();
+    const emergencyContactName = draft.emergencyContactName.trim();
+    const emergencyContactPhone = draft.emergencyContactPhone.trim();
+
+    if (residentName.length < 1 || residentName.length > FIELD_LIMITS.residentNameMax) {
+      setValidationError("Please enter a valid resident name (1–100 characters).");
+      return;
+    }
+    if (phoneNumber.length < 5 || phoneNumber.length > FIELD_LIMITS.phoneMax) {
+      setValidationError("Phone number must be between 5 and 32 characters.");
+      return;
+    }
+    if (address.length < 5 || address.length > FIELD_LIMITS.addressMax) {
+      setValidationError("Home address must be between 5 and 240 characters.");
+      return;
+    }
+    if (
+      emergencyContactName.length < 1 ||
+      emergencyContactName.length > FIELD_LIMITS.residentNameMax
+    ) {
+      setValidationError("Please enter a valid emergency contact name.");
+      return;
+    }
+    if (
+      emergencyContactPhone.length < 5 ||
+      emergencyContactPhone.length > FIELD_LIMITS.phoneMax
+    ) {
+      setValidationError(
+        "Emergency contact phone must be between 5 and 32 characters."
+      );
+      return;
+    }
+
+    setValidationError(null);
+    onComplete({
+      ...draft,
+      residentName,
+      phoneNumber,
+      address,
+      emergencyContactName,
+      emergencyContactPhone,
+    });
   };
 
   return (
@@ -63,10 +125,7 @@ export function SetupScreen({
 
       <main className="flex-1 w-full max-w-4xl mx-auto px-5 sm:px-8 py-8 sm:py-12">
         <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            onComplete(draft);
-          }}
+          onSubmit={handleSubmit}
           className="bg-white border border-slate-200/90 rounded-2xl shadow-sm p-6 sm:p-10 space-y-8"
         >
           <div className="border-b border-slate-200/80 pb-6">
@@ -82,12 +141,24 @@ export function SetupScreen({
             </p>
           </div>
 
+          {validationError && (
+            <div
+              role="alert"
+              className="px-4 py-3 rounded-xl border border-red-200 bg-red-50 text-red-800 text-xs flex items-center gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" aria-hidden="true" />
+              <span>{validationError}</span>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             <label className="block">
               <span className="text-xs font-medium text-slate-700">Name</span>
               <input
                 type="text"
                 required
+                minLength={1}
+                maxLength={FIELD_LIMITS.residentNameMax}
                 value={draft.residentName}
                 onChange={(e) =>
                   setDraft((prev) => ({
@@ -142,6 +213,8 @@ export function SetupScreen({
               <input
                 type="tel"
                 required
+                minLength={5}
+                maxLength={FIELD_LIMITS.phoneMax}
                 value={draft.phoneNumber}
                 onChange={(e) =>
                   setDraft((prev) => ({
@@ -160,6 +233,8 @@ export function SetupScreen({
               <input
                 type="text"
                 required
+                minLength={5}
+                maxLength={FIELD_LIMITS.addressMax}
                 value={draft.address}
                 onChange={(e) =>
                   setDraft((prev) => ({ ...prev, address: e.target.value }))
@@ -175,6 +250,8 @@ export function SetupScreen({
               <input
                 type="text"
                 required
+                minLength={1}
+                maxLength={FIELD_LIMITS.residentNameMax}
                 value={draft.emergencyContactName}
                 onChange={(e) =>
                   setDraft((prev) => ({
@@ -193,6 +270,8 @@ export function SetupScreen({
               <input
                 type="tel"
                 required
+                minLength={5}
+                maxLength={FIELD_LIMITS.phoneMax}
                 value={draft.emergencyContactPhone}
                 onChange={(e) =>
                   setDraft((prev) => ({
@@ -207,12 +286,18 @@ export function SetupScreen({
 
           <div className="pt-6 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 gap-6">
             <div>
-              <h2 className="text-xs font-medium text-slate-700 mb-2">
-                Trusted senders (family &amp; friends)
-              </h2>
+              <div className="flex items-center justify-between mb-2">
+                <h2 className="text-xs font-medium text-slate-700">
+                  Trusted senders (family &amp; friends)
+                </h2>
+                <span className="text-[11px] font-[family-name:var(--font-mono)] text-slate-400">
+                  {draft.trustedSenders.length}/{FIELD_LIMITS.trustedSendersMax}
+                </span>
+              </div>
               <div className="flex gap-2 mb-3">
                 <input
                   type="text"
+                  maxLength={100}
                   value={newSender}
                   onChange={(e) => setNewSender(e.target.value)}
                   onKeyDown={(e) => {
@@ -226,8 +311,11 @@ export function SetupScreen({
                 />
                 <button
                   type="button"
+                  disabled={
+                    draft.trustedSenders.length >= FIELD_LIMITS.trustedSendersMax
+                  }
                   onClick={handleAddSender}
-                  className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Add</span>
@@ -261,12 +349,18 @@ export function SetupScreen({
             </div>
 
             <div>
-              <h2 className="text-xs font-medium text-slate-700 mb-2">
-                Trusted stores
-              </h2>
+              <div className="flex items-center justify-between mb-2">
+                <h2 className="text-xs font-medium text-slate-700">
+                  Trusted stores
+                </h2>
+                <span className="text-[11px] font-[family-name:var(--font-mono)] text-slate-400">
+                  {draft.trustedStores.length}/{FIELD_LIMITS.trustedStoresMax}
+                </span>
+              </div>
               <div className="flex gap-2 mb-3">
                 <input
                   type="text"
+                  maxLength={120}
                   value={newStore}
                   onChange={(e) => setNewStore(e.target.value)}
                   onKeyDown={(e) => {
@@ -280,8 +374,11 @@ export function SetupScreen({
                 />
                 <button
                   type="button"
+                  disabled={
+                    draft.trustedStores.length >= FIELD_LIMITS.trustedStoresMax
+                  }
                   onClick={handleAddStore}
-                  className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Add</span>

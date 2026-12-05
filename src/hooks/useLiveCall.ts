@@ -5,6 +5,7 @@ import type {
   PolicyRule,
   PreferredLanguage,
   ResidentProfile,
+  UsageMetricEntry,
 } from "../data/mockOrders";
 import { getFirebaseIdToken } from "../services/firebaseClient";
 
@@ -59,13 +60,25 @@ export interface StartCallOptions {
 interface UseLiveCallOptions {
   onToolCall?: (call: LiveToolCall) => void;
   onCallEnded?: (summary: CallUsageSummary) => void;
+  onUsageMetric?: (metric: UsageMetricEntry) => void;
 }
 
 const TARGET_INPUT_SAMPLE_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
 const SPEECH_ACTIVITY_THRESHOLD = 0.065;
 const SPEECH_SILENCE_MS = 320;
-const LIVE_COST_PER_SECOND_USD = 0.032 / 60;
+const LIVE_AUDIO_INPUT_PRICE = 0.000075;
+const LIVE_AUDIO_OUTPUT_PRICE = 0.0003;
+const DECISIVE_VOICE_TOOLS = new Set([
+  "approve_order",
+  "reject_order",
+  "block_sender",
+  "set_policy",
+  "lock_address",
+  "alert_contact",
+]);
+const FAREWELL_REGEX =
+  /\b(goodbye|bye|good night|see you|take care|have a good|that's all|nothing else|hang up|end the call|end call|cut the call|seri bye|poittu varen|podhum|thank you,? bye)\b/i;
 
 const TANGLISH_HINTS =
   /\b(anna|akka|enga|enna|vendam|venam|illai|illa|aamam|aama|pannunga|pannu|pannungo|seri|sari|romba|naan|naanga|neenga|irukku|vandhirukku|varala|cancel pannu|reject pannu|accept pannu|order pannala|eppo|yaaru|thambi)\b/i;
@@ -294,6 +307,11 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
     onCallEndedRef.current = hookOptions?.onCallEnded;
   }, [hookOptions?.onCallEnded]);
 
+  const onUsageMetricRef = useRef(hookOptions?.onUsageMetric);
+  useEffect(() => {
+    onUsageMetricRef.current = hookOptions?.onUsageMetric;
+  }, [hookOptions?.onUsageMetric]);
+
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
@@ -317,6 +335,12 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
   const lastGuardianTextRef = useRef<string>("");
   const preferredLangRef = useRef<PreferredLanguage>("English");
   const pendingBargeInIdRef = useRef<string | null>(null);
+  const isEndingRef = useRef<boolean>(false);
+  const decisiveToolCalledRef = useRef<boolean>(false);
+  const farewellDetectedRef = useRef<boolean>(false);
+  const postTurnAutoEndTimerRef = useRef<number | null>(null);
+  const playbackEndPollRef = useRef<number | null>(null);
+  const endCallRef = useRef<(() => void) | null>(null);
   const sessionStatsRef = useRef<{
     orderId: string;
     durationSeconds: number;
@@ -338,6 +362,17 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
     guardianId: string | null;
   }>({ callerId: null, guardianId: null });
 
+  const clearAutoEndTimers = useCallback(() => {
+    if (postTurnAutoEndTimerRef.current !== null) {
+      window.clearTimeout(postTurnAutoEndTimerRef.current);
+      postTurnAutoEndTimerRef.current = null;
+    }
+    if (playbackEndPollRef.current !== null) {
+      window.clearInterval(playbackEndPollRef.current);
+      playbackEndPollRef.current = null;
+    }
+  }, []);
+
   const dispatchCallSummaryIfNeeded = useCallback(() => {
     const s = sessionStatsRef.current;
     if (s.endedDispatched) return;
@@ -347,15 +382,18 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
       Math.round(s.voiceInputSeconds + s.voiceOutputSeconds)
     );
     if (totalSeconds <= 0 && s.bargeInCount === 0) return;
+    const audioUsd =
+      s.voiceInputSeconds * LIVE_AUDIO_INPUT_PRICE +
+      s.voiceOutputSeconds * LIVE_AUDIO_OUTPUT_PRICE;
+    const estimatedUsd =
+      audioUsd > 0 ? audioUsd : s.durationSeconds * LIVE_AUDIO_INPUT_PRICE;
     onCallEndedRef.current?.({
       orderId: s.orderId,
       durationSeconds: totalSeconds,
       voiceInputSeconds: Number(s.voiceInputSeconds.toFixed(1)),
       voiceOutputSeconds: Number(s.voiceOutputSeconds.toFixed(1)),
       bargeInCount: s.bargeInCount,
-      estimatedCostUsd: Number(
-        (totalSeconds * LIVE_COST_PER_SECOND_USD).toFixed(6)
-      ),
+      estimatedCostUsd: Number(estimatedUsd.toFixed(6)),
     });
   }, []);
 
@@ -374,7 +412,11 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
   }, []);
 
   const cleanupResources = useCallback(() => {
+    clearAutoEndTimers();
     isReadyRef.current = false;
+    isEndingRef.current = false;
+    decisiveToolCalledRef.current = false;
+    farewellDetectedRef.current = false;
     isSpeechActiveRef.current = false;
     lastSpeechAtRef.current = 0;
     speechEndDetectedAtRef.current = null;
@@ -587,6 +629,9 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
 
       dispatchCallSummaryIfNeeded();
       cleanupResources();
+      isEndingRef.current = false;
+      decisiveToolCalledRef.current = false;
+      farewellDetectedRef.current = false;
       setError(null);
       setAudioOutputBlocked(false);
       setIsMuted(false);
@@ -720,7 +765,7 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
         };
 
         processor.onaudioprocess = (event) => {
-          if (!isReadyRef.current || isMutedRef.current) {
+          if (!isReadyRef.current || isMutedRef.current || isEndingRef.current) {
             userLevelTargetRef.current = 0;
             return;
           }
@@ -730,6 +775,10 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
 
           const nowPerf = performance.now();
           if (rmsLevel > SPEECH_ACTIVITY_THRESHOLD) {
+            if (postTurnAutoEndTimerRef.current !== null) {
+              window.clearTimeout(postTurnAutoEndTimerRef.current);
+              postTurnAutoEndTimerRef.current = null;
+            }
             isSpeechActiveRef.current = true;
             lastSpeechAtRef.current = nowPerf;
             speechEndDetectedAtRef.current = null;
@@ -781,6 +830,44 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
         };
         rafRef.current = requestAnimationFrame(tickMeters);
 
+        const finishWhenPlaybackCompletes = (forceMaxMs = 5500) => {
+          isEndingRef.current = true;
+          if (postTurnAutoEndTimerRef.current !== null) {
+            window.clearTimeout(postTurnAutoEndTimerRef.current);
+            postTurnAutoEndTimerRef.current = null;
+          }
+          if (playbackEndPollRef.current !== null) {
+            return;
+          }
+          const deadline = Date.now() + forceMaxMs;
+          const finishNow = () => {
+            if (playbackEndPollRef.current !== null) {
+              window.clearInterval(playbackEndPollRef.current);
+              playbackEndPollRef.current = null;
+            }
+            if (wsRef.current === ws) {
+              endCallRef.current?.();
+            }
+          };
+
+          const hasPendingAudio = () =>
+            activeSourcesRef.current.size > 0 ||
+            (outputAudioCtxRef.current !== null &&
+              nextStartTimeRef.current >
+                outputAudioCtxRef.current.currentTime + 0.08);
+
+          if (!hasPendingAudio()) {
+            playbackEndPollRef.current = window.setInterval(finishNow, 250);
+            return;
+          }
+
+          playbackEndPollRef.current = window.setInterval(() => {
+            if (!hasPendingAudio() || Date.now() >= deadline) {
+              finishNow();
+            }
+          }, 120);
+        };
+
         ws.onmessage = (event) => {
           try {
             const msg = JSON.parse(event.data as string) as {
@@ -791,6 +878,8 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
               id?: string;
               name?: string;
               args?: Record<string, unknown>;
+              metric?: UsageMetricEntry;
+              usageMetric?: UsageMetricEntry;
             };
 
             switch (msg.type) {
@@ -814,6 +903,10 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
                 break;
               case "audio":
                 if (msg.audio) {
+                  if (postTurnAutoEndTimerRef.current !== null) {
+                    window.clearTimeout(postTurnAutoEndTimerRef.current);
+                    postTurnAutoEndTimerRef.current = null;
+                  }
                   if (
                     awaitingAgentReplyRef.current ||
                     speechEndDetectedAtRef.current !== null
@@ -837,11 +930,27 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
                 break;
               case "toolCall":
                 if (msg.name) {
+                  if (msg.name === "end_call") {
+                    isEndingRef.current = true;
+                    if (postTurnAutoEndTimerRef.current !== null) {
+                      window.clearTimeout(postTurnAutoEndTimerRef.current);
+                      postTurnAutoEndTimerRef.current = null;
+                    }
+                  } else if (DECISIVE_VOICE_TOOLS.has(msg.name)) {
+                    decisiveToolCalledRef.current = true;
+                  }
                   onToolCallRef.current?.({
                     id: msg.id,
                     name: msg.name,
                     args: msg.args ?? {},
                   });
+                }
+                break;
+              case "ending":
+                isEndingRef.current = true;
+                if (postTurnAutoEndTimerRef.current !== null) {
+                  window.clearTimeout(postTurnAutoEndTimerRef.current);
+                  postTurnAutoEndTimerRef.current = null;
                 }
                 break;
               case "interrupted": {
@@ -879,11 +988,25 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
               }
               case "inputTranscript":
                 if (msg.text) {
+                  if (postTurnAutoEndTimerRef.current !== null) {
+                    window.clearTimeout(postTurnAutoEndTimerRef.current);
+                    postTurnAutoEndTimerRef.current = null;
+                  }
+                  if (FAREWELL_REGEX.test(msg.text)) {
+                    farewellDetectedRef.current = true;
+                  }
                   appendTranscript("caller", msg.text);
                 }
                 break;
               case "outputTranscript":
                 if (msg.text) {
+                  if (postTurnAutoEndTimerRef.current !== null) {
+                    window.clearTimeout(postTurnAutoEndTimerRef.current);
+                    postTurnAutoEndTimerRef.current = null;
+                  }
+                  if (FAREWELL_REGEX.test(msg.text)) {
+                    farewellDetectedRef.current = true;
+                  }
                   pendingBargeInIdRef.current = null;
                   appendTranscript("guardian", msg.text);
                 }
@@ -891,6 +1014,23 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
               case "turnComplete":
                 activeSpeakerTurnRef.current.guardianId = null;
                 pendingBargeInIdRef.current = null;
+                if (isEndingRef.current || farewellDetectedRef.current) {
+                  finishWhenPlaybackCompletes(5500);
+                } else if (decisiveToolCalledRef.current) {
+                  if (postTurnAutoEndTimerRef.current !== null) {
+                    window.clearTimeout(postTurnAutoEndTimerRef.current);
+                  }
+                  postTurnAutoEndTimerRef.current = window.setTimeout(() => {
+                    postTurnAutoEndTimerRef.current = null;
+                    if (
+                      wsRef.current === ws &&
+                      !isSpeechActiveRef.current &&
+                      activeSourcesRef.current.size === 0
+                    ) {
+                      finishWhenPlaybackCompletes(2000);
+                    }
+                  }, 4000);
+                }
                 break;
               case "error": {
                 const formatted = formatClientError(msg.message ?? msg);
@@ -901,11 +1041,23 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
                 setStatus("error");
                 break;
               }
+              case "usageMetric":
+                if (msg.metric) {
+                  onUsageMetricRef.current?.(msg.metric);
+                }
+                break;
               case "closed":
-                dispatchCallSummaryIfNeeded();
-                cleanupResources();
-                setActiveOrder(null);
-                setStatus("idle");
+                if (msg.usageMetric) {
+                  onUsageMetricRef.current?.(msg.usageMetric);
+                }
+                if (activeSourcesRef.current.size > 0) {
+                  finishWhenPlaybackCompletes(4500);
+                } else {
+                  dispatchCallSummaryIfNeeded();
+                  cleanupResources();
+                  setActiveOrder(null);
+                  setStatus("idle");
+                }
                 break;
             }
           } catch (parseErr) {
@@ -929,6 +1081,13 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
             wasClean: ev.wasClean,
           });
           if (wsRef.current === ws) {
+            if (
+              (ev.code === 1000 || ev.code === 1005) &&
+              activeSourcesRef.current.size > 0
+            ) {
+              finishWhenPlaybackCompletes(4500);
+              return;
+            }
             dispatchCallSummaryIfNeeded();
             cleanupResources();
             if (ev.code !== 1000 && ev.code !== 1005) {
@@ -982,11 +1141,66 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
   );
 
   const endCall = useCallback(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      // Detach socket from wsRef so cleanupResources resets UI/audio immediately
+      // while allowing the server ~2s to flush and return the final usageMetric event.
+      wsRef.current = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      let detachTimer: number | null = null;
+      const closeDetached = () => {
+        if (detachTimer !== null) {
+          window.clearTimeout(detachTimer);
+          detachTimer = null;
+        }
+        ws.onmessage = null;
+        if (
+          ws.readyState === WebSocket.OPEN ||
+          ws.readyState === WebSocket.CONNECTING
+        ) {
+          try {
+            ws.close(1000, "Call finished");
+          } catch {
+            // Ignore close errors.
+          }
+        }
+      };
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as {
+            type?: string;
+            metric?: UsageMetricEntry;
+            usageMetric?: UsageMetricEntry;
+          };
+          if (msg.type === "usageMetric" && msg.metric) {
+            onUsageMetricRef.current?.(msg.metric);
+          } else if (msg.type === "closed") {
+            if (msg.usageMetric) {
+              onUsageMetricRef.current?.(msg.usageMetric);
+            }
+            closeDetached();
+          }
+        } catch {
+          // Ignore malformed tail messages.
+        }
+      };
+      detachTimer = window.setTimeout(closeDetached, 2000);
+      try {
+        ws.send(JSON.stringify({ type: "end_call" }));
+      } catch {
+        closeDetached();
+      }
+    }
     dispatchCallSummaryIfNeeded();
     cleanupResources();
     setActiveOrder(null);
     setStatus("idle");
   }, [cleanupResources, dispatchCallSummaryIfNeeded]);
+
+  useEffect(() => {
+    endCallRef.current = endCall;
+  }, [endCall]);
 
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
