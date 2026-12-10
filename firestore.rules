@@ -151,7 +151,7 @@ service cloud.firestore {
     }
 
     function isValidProtectedAddress(data, addressId) {
-      return data.size() == 10 &&
+      return (data.size() == 10 || data.size() == 11) &&
         data.keys().hasAll([
           'userId',
           'address',
@@ -164,6 +164,20 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'address',
+          'trustedSenders',
+          'trustedStores',
+          'blockedSenders',
+          'activePolicies',
+          'rules',
+          'addressLock',
+          'ordersClearedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        (!('ordersClearedAt' in data) || data.ordersClearedAt is timestamp) &&
         data.userId == addressId &&
         isValidString(data.address, 5, 240) &&
         isValidStringList30(data.trustedSenders, 100) &&
@@ -388,6 +402,7 @@ service cloud.firestore {
       allow create: if isValidId(addressId) &&
         isOwner(addressId) &&
         isValidProtectedAddress(incoming(), addressId) &&
+        (!('ordersClearedAt' in incoming()) || incoming().ordersClearedAt == request.time) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(addressId) &&
@@ -396,6 +411,9 @@ service cloud.firestore {
         isValidProtectedAddress(incoming(), addressId) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        (!('ordersClearedAt' in existing()) || 'ordersClearedAt' in incoming()) &&
+        (!('ordersClearedAt' in incoming().diff(existing()).affectedKeys()) ||
+          ('ordersClearedAt' in incoming() && incoming().ordersClearedAt == request.time)) &&
         (
           ('userId' in existing() &&
             existing().userId == addressId &&
@@ -407,6 +425,7 @@ service cloud.firestore {
               'activePolicies',
               'rules',
               'addressLock',
+              'ordersClearedAt',
               'updatedAt'
             ])
           ) ||
@@ -423,6 +442,7 @@ service cloud.firestore {
               'activePolicies',
               'rules',
               'addressLock',
+              'ordersClearedAt',
               'updatedAt'
             ])
           )

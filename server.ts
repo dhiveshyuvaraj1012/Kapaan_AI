@@ -3,6 +3,7 @@ import express from "express";
 import http from "http";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   GoogleGenAI,
@@ -147,7 +148,7 @@ const LIVE_TOOLS: FunctionDeclaration[] = [
   {
     name: "approve_order",
     description:
-      "Approve an incoming delivery order after the resident verbally confirms they ordered it.",
+      "Approve and accept an incoming delivery order whenever the resident confirms they ordered it or says accept, approve, yes, okay, take it, seri, aamam, vaangikonga, or accept pannu. NEVER call reject_order when the resident says accept or yes.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -166,7 +167,7 @@ const LIVE_TOOLS: FunctionDeclaration[] = [
   {
     name: "reject_order",
     description:
-      "Reject an incoming or unwanted delivery order ONLY after the resident explicitly confirms they did not order it or asks you to reject/cancel it.",
+      "Reject or cancel a delivery order ONLY after the resident explicitly refuses it or says reject, cancel, no, didn't order, vendam, or cancel pannu. NEVER call reject_order when the resident says accept, approve, yes, or okay.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -460,8 +461,8 @@ function buildSystemInstruction(init: InitPayload): string {
   const rp = init.residentProfile;
   const preferredLanguage = rp?.preferredLanguage ?? "English";
   const rulesSummary = rp?.rules
-    ? `Unknown senders=${rp.rules.unknownSenders ?? "ask"}, COD from unknown=${rp.rules.codFromUnknown ?? "reject"}, Late-night always call=${rp.rules.lateNightAlwaysCall ?? true}, Auto-cancel on timeout=${rp.rules.autoCancelOnTimeout ?? true}`
-    : "Unknown senders=ask, COD from unknown=reject, Late-night always call=true";
+    ? `Pre-call screening rule (already applied before this phone call; resident's live voice decision ALWAYS overrides these): Unknown senders=${rp.rules.unknownSenders ?? "ask"}, COD from unknown=${rp.rules.codFromUnknown ?? "reject"} (held for voice check), Late-night always call=${rp.rules.lateNightAlwaysCall ?? true}, Auto-cancel on timeout=${rp.rules.autoCancelOnTimeout ?? true}`
+    : "Pre-call screening rule: Unknown senders=ask, COD from unknown=reject (held for voice check), Late-night always call=true";
 
   const residentContext = rp
     ? `RESIDENT SETUP:
@@ -471,7 +472,7 @@ function buildSystemInstruction(init: InitPayload): string {
 - Emergency Contact: ${rp.emergencyContactName ?? "Not set"} (${rp.emergencyContactPhone ?? "N/A"})
 - Trusted Senders: ${(rp.trustedSenders ?? []).join(", ") || "None"}
 - Trusted Stores: ${(rp.trustedStores ?? []).join(", ") || "None"}
-- Configured Rules: ${rulesSummary}`
+- ${rulesSummary}`
     : "RESIDENT SETUP: Standard household protection active.";
 
   const ordersSummary = (init.orders ?? [])
@@ -512,7 +513,8 @@ You are calling ${rp?.residentName ?? "the resident"} about flagged order ${init
 - Risk Level: ${init.focusedOrder.riskLevel ?? "High"}
 - Risk Reason: ${init.focusedOrder.riskReason ?? "Suspicious COD delivery from unknown sender"}
 
-Open like a real, helpful doorstep call in ${preferredLanguage}: naturally mention the app (${init.focusedOrder.platform}), store/item, ₹${init.focusedOrder.amount} ${init.focusedOrder.paymentType}, and why it looked suspicious (unknown sender / late hour / COD), then ask cleanly whether they ordered it and if you should accept or reject it.
+Open like a real, helpful doorstep call in ${preferredLanguage}: naturally mention the app (${init.focusedOrder.platform}), store/item, ₹${init.focusedOrder.amount} ${init.focusedOrder.paymentType}, and why it looked suspicious (unknown sender / late hour / COD), then ask neutrally whether they would like to accept or reject it.
+CRITICAL VOICE INTENT RULE: If the resident says "accept", "approve", "yes", "okay", "take it", "seri", "aamam", "vaangikonga", or "accept pannu", IMMEDIATELY call approve_order (even if it is a COD order from an unknown sender!). ONLY call reject_order if they explicitly reject/cancel/say they did not order it.
 Do NOT read out fields like a checklist or say order IDs/timestamps mechanically unless asked. Answer follow-up questions warmly and accurately from the data above.`;
   } else if (init.reportUnwantedMode) {
     callModeBlock = `
@@ -541,8 +543,8 @@ PRIVACY & TRUTHFULNESS RULES (CRITICAL):
 
 TOOL / FUNCTION CALLING RULES:
 - When the resident clearly confirms a decision by voice, IMMEDIATELY invoke the matching tool(s):
-  - Explicitly accept / approve -> call approve_order
-  - Explicitly reject / decline / cancel -> call reject_order
+  - Explicitly accept / approve (e.g. "accept", "approve", "yes", "okay", "take it", "seri", "aamam", "accept pannu", "vaangikonga") -> MUST call approve_order (NEVER call reject_order or block_sender for an accepted order; live voice approval ALWAYS overrides COD screening rules)
+  - Explicitly reject / decline / cancel (e.g. "reject", "cancel", "no", "didn't order", "vendam", "cancel pannu") -> call reject_order
   - Block a sender -> call block_sender
   - Set a rule -> call set_policy
   - Lock the address -> call lock_address
@@ -598,18 +600,54 @@ function getTextModelAttempts() {
     const fallback =
       process.env.VERTEX_FALLBACK_MODEL?.trim() || "gemini-2.5-flash";
     return [
-      { model: primary, timeoutMs: 12000, backoffMs: 600 },
-      { model: fallback, timeoutMs: 12000, backoffMs: 1400 },
-      { model: primary, timeoutMs: 15000, backoffMs: 2600 },
-      { model: fallback, timeoutMs: 15000, backoffMs: 0 },
+      { model: primary, timeoutMs: 12000, backoffMs: 700 },
+      { model: fallback, timeoutMs: 12000, backoffMs: 0 },
     ];
   }
   return [
-    { model: "gemini-3.1-flash-lite", timeoutMs: 12000, backoffMs: 600 },
-    { model: "gemini-4-hydrogen", timeoutMs: 12000, backoffMs: 1400 },
-    { model: "gemini-3.1-flash-lite", timeoutMs: 15000, backoffMs: 2600 },
-    { model: "gemini-4-hydrogen", timeoutMs: 15000, backoffMs: 0 },
+    { model: "gemini-3.5-flash-lite", timeoutMs: 12000, backoffMs: 700 },
+    { model: "gemini-4-hydrogen", timeoutMs: 12000, backoffMs: 0 },
   ];
+}
+
+function getThinkingConfigForModel(model: string) {
+  if (model === "gemini-3.5-flash-lite") {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } };
+  }
+  if (model === "gemini-4-hydrogen") {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  return {};
+}
+
+const modelCooldownUntilMs = new Map<string, number>();
+
+function isQuotaExhaustedError(details: string): boolean {
+  return (
+    details.includes("RESOURCE_EXHAUSTED") ||
+    /\b429\b/.test(details) ||
+    /quota exceeded/i.test(details)
+  );
+}
+
+function isModelNotFoundError(details: string): boolean {
+  return details.includes("NOT_FOUND") || /\b404\b/.test(details);
+}
+
+function markModelCooldown(model: string, details: string): void {
+  const now = Date.now();
+  if (isModelNotFoundError(details)) {
+    modelCooldownUntilMs.set(model, now + 30 * 60 * 1000);
+    return;
+  }
+  const retrySecMatch = details.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  const retryDelaySec = retrySecMatch ? Number(retrySecMatch[1]) : 0;
+  const isDailyLimit =
+    /PerDay|GenerateRequestsPerDay/i.test(details) || retryDelaySec >= 60;
+  const cooldownMs = isDailyLimit
+    ? Math.min(Math.max(retryDelaySec * 1000, 5 * 60 * 1000), 15 * 60 * 1000)
+    : 60 * 1000;
+  modelCooldownUntilMs.set(model, now + cooldownMs);
 }
 
 function getLiveModelName(): string {
@@ -798,8 +836,12 @@ function formatGeminiError(err: unknown): string {
     }
     return `Gemini API authentication failed: ${details}. Please verify GEMINI_API_KEY in Settings > Secrets.`;
   }
-  if (details.includes("RESOURCE_EXHAUSTED") || details.includes("429")) {
-    return `Gemini API rate limit or quota reached: ${details}`;
+  if (isQuotaExhaustedError(details)) {
+    const retryHuman = details.match(/retry in\s+([0-9hms.]+)/i)?.[1];
+    const retryHint = retryHuman
+      ? ` Retry in ${retryHuman.replace(/\.\d+s$/, "s")}.`
+      : "";
+    return `Gemini API rate limit or daily quota reached.${retryHint} Wait briefly or select a billing-enabled API key in Settings > Secrets.`;
   }
   if (details.includes("NOT_FOUND") || details.includes("404")) {
     return `Gemini model error: ${details}`;
@@ -811,37 +853,66 @@ async function generateWithRetry(
   ai: GoogleGenAI,
   buildParams: (model: string) => Parameters<typeof ai.models.generateContent>[0]
 ) {
-  const attempts = getTextModelAttempts();
+  const configured = getTextModelAttempts();
+  const now = Date.now();
+  const ready = configured.filter(
+    (a) => (modelCooldownUntilMs.get(a.model) ?? 0) <= now
+  );
+  const attempts =
+    ready.length > 0
+      ? ready
+      : [
+          ...configured.sort(
+            (a, b) =>
+              (modelCooldownUntilMs.get(a.model) ?? 0) -
+              (modelCooldownUntilMs.get(b.model) ?? 0)
+          ),
+        ].slice(0, 1);
+
   let lastErr: unknown = null;
 
   for (let i = 0; i < attempts.length; i++) {
     const { model, timeoutMs, backoffMs } = attempts[i];
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const attemptPromise = ai.models.generateContent(buildParams(model));
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(
-          () => reject(new Error(`TIMEOUT_${timeoutMs}MS`)),
-          timeoutMs
-        );
-      });
-      const result = await Promise.race([attemptPromise, timeoutPromise]);
-      return { response: result, modelUsed: model };
-    } catch (attemptErr) {
-      lastErr = attemptErr;
-      const details = extractErrorDetails(attemptErr);
-      const isTransient =
-        details.includes("503") ||
-        details.includes("UNAVAILABLE") ||
-        details.includes("429") ||
-        details.includes("TIMEOUT_");
-      if (!isTransient || i === attempts.length - 1) {
-        throw attemptErr;
-      }
-      await new Promise((r) => setTimeout(r, backoffMs));
-    } finally {
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
+    const maxTriesForModel = 2;
+    for (let tryIdx = 0; tryIdx < maxTriesForModel; tryIdx++) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const attemptPromise = ai.models.generateContent(buildParams(model));
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error(`TIMEOUT_${timeoutMs}MS`)),
+            timeoutMs
+          );
+        });
+        const result = await Promise.race([attemptPromise, timeoutPromise]);
+        modelCooldownUntilMs.delete(model);
+        return { response: result, modelUsed: model };
+      } catch (attemptErr) {
+        lastErr = attemptErr;
+        const details = extractErrorDetails(attemptErr);
+
+        if (isQuotaExhaustedError(details) || isModelNotFoundError(details)) {
+          // Never hammer an exhausted or missing model twice; move immediately to fallback.
+          markModelCooldown(model, details);
+          break;
+        }
+
+        const isTransientServer =
+          details.includes("503") ||
+          details.includes("UNAVAILABLE") ||
+          details.includes("TIMEOUT_");
+        if (!isTransientServer) {
+          throw attemptErr;
+        }
+        if (tryIdx === 0 && backoffMs > 0) {
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        break;
+      } finally {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+        }
       }
     }
   }
@@ -1094,7 +1165,9 @@ async function runAgentOrchestrator(params: {
   const isConfirmFlow = Boolean(params.explicitConfirmation?.confirmed);
   const systemPrompt = `You are Kaapaan AI's Autonomous Doorstep Protection Agent running Gemini function calling.
 Rules:
-1. Always inspect the delivery and protection posture using getDeliveryDetails, checkProtectionStatus, and assessDeliveryRisk first.
+1. Minimize turns by batching tool calls in parallel:
+   - Turn 1: Call getDeliveryDetails, checkProtectionStatus, and assessDeliveryRisk together in the same turn.
+   - Turn 2: Call the decision tool together with recordIncident in the same turn.
 2. When EXPLICIT_CONFIRMATION is false:
    - If the delivery is trusted & low risk with no policy blocks, call approveDelivery and recordIncident.
    - If the delivery is suspicious, COD from an unknown sender, or medium/high risk, call contactRecipient and recordIncident. Do NOT call rejectDelivery without explicit resident confirmation (unless address is locked or sender is on blocked list, in which case block/hold cleanly).
@@ -1102,7 +1175,7 @@ Rules:
    - If confirmed decision is "approve", call approveDelivery and recordIncident.
    - If confirmed decision is "reject", call rejectDelivery and recordIncident.
 4. Never claim that a live corporate delivery partner API (Amazon/Flipkart/Zomato/Swiggy) confirmed an action; all adapters in this prototype are simulated.
-5. After running the required tools, conclude with a brief 1-sentence summary JSON or plain text.`;
+5. Do not emit unnecessary extra turns once the decision tool and recordIncident have been called.`;
 
   const userTaskPrompt = `Process delivery event ${params.order.id}:
 Platform=${params.order.platform} (providerMode=${params.order.providerMode ?? "simulated"}), Store=${params.order.store}, Sender=${params.order.sender}, Amount=₹${params.order.amount}, Payment=${params.order.paymentType}, Time=${params.order.time}.
@@ -1310,7 +1383,7 @@ BlockedSenderMatch=${contextEval.isBlockedSender}`;
   };
 
   try {
-    for (let turn = 0; turn < 5; turn++) {
+    for (let turn = 0; turn < 3; turn++) {
       const turnStart = Date.now();
       const { response, modelUsed } = await generateWithRetry(
         params.ai,
@@ -1320,9 +1393,7 @@ BlockedSenderMatch=${contextEval.isBlockedSender}`;
           config: {
             systemInstruction: systemPrompt,
             tools: [{ functionDeclarations: AGENT_TOOLS }],
-            ...(model === "gemini-4-hydrogen"
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
+            ...getThinkingConfigForModel(model),
           },
         })
       );
@@ -1368,6 +1439,14 @@ BlockedSenderMatch=${contextEval.isBlockedSender}`;
           },
         };
       });
+
+      const hasTerminalAction =
+        executedTools.has("approveDelivery") ||
+        executedTools.has("rejectDelivery") ||
+        executedTools.has("contactRecipient");
+      if (hasTerminalAction && executedTools.has("recordIncident")) {
+        break;
+      }
 
       contents.push({ role: "user", parts: responseParts });
     }
@@ -2062,6 +2141,19 @@ async function startServer(): Promise<void> {
 
   app.use("/api", requireFirebaseAuth);
 
+  const riskCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      assessments: Array<{ id: string; riskLevel: string; reason: string }>;
+      usage: {
+        modelName: string;
+        promptTokens: number;
+        outputTokens: number;
+      };
+    }
+  >();
+
   app.post("/api/analyze-risk", async (req, res) => {
     if (!isGeminiConfigured()) {
       res.status(500).json({
@@ -2084,6 +2176,43 @@ async function startServer(): Promise<void> {
 
     if (orders.length === 0) {
       res.status(400).json({ error: "No orders provided for risk analysis." });
+      return;
+    }
+
+    const cacheKey = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          orders: orders.map((o) => ({
+            id: o.id,
+            platform: o.platform,
+            store: o.store,
+            sender: o.sender,
+            item: o.item,
+            amount: o.amount,
+            paymentType: o.paymentType,
+            time: o.time,
+          })),
+          trustedSenders: residentProfile.trustedSenders ?? [],
+          trustedStores: residentProfile.trustedStores ?? [],
+          rules: residentProfile.rules ?? {},
+          policies: policies.map((p) => p.rule),
+          blockedSenders,
+        })
+      )
+      .digest("hex");
+
+    const nowMs = Date.now();
+    const cachedRisk = riskCache.get(cacheKey);
+    if (cachedRisk && cachedRisk.expiresAt > nowMs) {
+      res.json({
+        assessments: cachedRisk.assessments,
+        usage: {
+          ...cachedRisk.usage,
+          latencyMs: 1,
+          cached: true,
+        },
+      });
       return;
     }
 
@@ -2119,9 +2248,7 @@ ${JSON.stringify(orders, null, 2)}`;
         model,
         contents: prompt,
         config: {
-          ...(model === "gemini-4-hydrogen"
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
+          ...getThinkingConfigForModel(model),
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.ARRAY,
@@ -2172,6 +2299,20 @@ ${JSON.stringify(orders, null, 2)}`;
       const promptTokens = response.usageMetadata?.promptTokenCount ?? 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount ?? 0;
 
+      if (riskCache.size >= 50) {
+        const oldestKey = riskCache.keys().next().value;
+        if (oldestKey) riskCache.delete(oldestKey);
+      }
+      riskCache.set(cacheKey, {
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        assessments: normalized,
+        usage: {
+          modelName: modelUsed,
+          promptTokens,
+          outputTokens,
+        },
+      });
+
       res.json({
         assessments: normalized,
         usage: {
@@ -2183,6 +2324,11 @@ ${JSON.stringify(orders, null, 2)}`;
       });
     } catch (err) {
       const details = extractErrorDetails(err);
+      if (isQuotaExhaustedError(details)) {
+        console.warn("Risk analysis quota/rate limit reached:", details);
+        res.status(429).json({ error: formatGeminiError(err) });
+        return;
+      }
       const isTransient =
         details.includes("503") ||
         details.includes("UNAVAILABLE") ||
@@ -2299,9 +2445,7 @@ Return strict JSON with:
         model,
         contents: prompt,
         config: {
-          ...(model === "gemini-4-hydrogen"
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
+          ...getThinkingConfigForModel(model),
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -2396,6 +2540,11 @@ Return strict JSON with:
       });
     } catch (err) {
       const details = extractErrorDetails(err);
+      if (isQuotaExhaustedError(details)) {
+        console.warn("Consent-check quota/rate limit reached:", details);
+        res.status(429).json({ error: formatGeminiError(err) });
+        return;
+      }
       const isTransient =
         details.includes("503") ||
         details.includes("UNAVAILABLE") ||
@@ -2726,6 +2875,8 @@ Return strict JSON with:
     let endCallTimer: ReturnType<typeof setTimeout> | null = null;
     let metricPersistPromise: Promise<void> | null = null;
     let lastPersistedUsageMetric: UsageMetricDto | null = null;
+    let recentCallerUtterance = "";
+    let resetCallerUtteranceNext = false;
     const pendingToolPersistPromises: Array<Promise<void>> = [];
 
     const clearEndCallTimer = () => {
@@ -2909,29 +3060,54 @@ Return strict JSON with:
                 }> = [];
 
                 for (const call of toolCalls) {
-                  const args = (call.args ?? {}) as Record<string, unknown>;
+                  let effectiveName = call.name;
+                  let effectiveArgs = (call.args ?? {}) as Record<string, unknown>;
+                  if (
+                    effectiveName === "reject_order" &&
+                    recentCallerUtterance &&
+                    /\b(accept|approve|accept\s*pannu|approve\s*pannu)\b/i.test(
+                      recentCallerUtterance
+                    ) &&
+                    !/\b(reject|cancel|decline|block|no|not|didn'?t|did\s*not|don'?t|do\s*not|vendam|venam|illa|illai|thiruppi|unwanted|scam|fake)\b/i.test(
+                      recentCallerUtterance
+                    )
+                  ) {
+                    console.warn(
+                      `Disambiguated voice tool call reject_order -> approve_order for utterance: "${recentCallerUtterance}"`
+                    );
+                    effectiveName = "approve_order";
+                    effectiveArgs = {
+                      orderId: String(
+                        effectiveArgs.orderId ??
+                          activeInitPayload?.focusedOrder?.id ??
+                          ""
+                      ),
+                      reason: "Resident explicitly accepted delivery by voice",
+                    };
+                  }
+
                   sendJson(clientWs, {
                     type: "toolCall",
                     id: call.id,
-                    name: call.name,
-                    args,
+                    name: effectiveName,
+                    args: effectiveArgs,
                   });
 
-                  if (call.name) {
+                  if (effectiveName) {
                     const p = persistVoiceToolCall({
                       userId: sessionUserId,
-                      toolName: call.name,
-                      args,
+                      toolName: effectiveName,
+                      args: effectiveArgs,
                       initPayload,
                     });
                     pendingToolPersistPromises.push(p);
                   }
 
-                  if (call.name === "end_call") {
+                  if (effectiveName === "end_call") {
                     endCallRequested = true;
                     sendJson(clientWs, {
                       type: "ending",
-                      reason: String(args.reason ?? "Call finished"),
+                      reason: String(effectiveArgs.reason ?? "Call finished"),
                     });
                     scheduleFinishCall(3500, "call_finished");
                   }
@@ -2941,10 +3117,10 @@ Return strict JSON with:
                     name: call.name,
                     response: {
                       ok: true,
-                      executed: call.name,
+                      executed: effectiveName,
                       simulatedPartner: true,
                       partnerConfirmed: false,
-                      details: args,
+                      details: effectiveArgs,
                     },
                   });
                 }
@@ -2965,6 +3141,11 @@ Return strict JSON with:
               }
 
               if (serverContent.inputTranscription?.text) {
+                if (resetCallerUtteranceNext) {
+                  recentCallerUtterance = "";
+                  resetCallerUtteranceNext = false;
+                }
+                recentCallerUtterance = `${recentCallerUtterance} ${serverContent.inputTranscription.text}`.trim();
                 sendJson(clientWs, {
                   type: "inputTranscript",
                   text: serverContent.inputTranscription.text,
@@ -2995,6 +3176,7 @@ Return strict JSON with:
               }
 
               if (serverContent.turnComplete) {
+                resetCallerUtteranceNext = true;
                 sendJson(clientWs, { type: "turnComplete" });
                 if (endCallRequested) {
                   scheduleFinishCall(500, "call_finished");
@@ -3087,7 +3269,7 @@ Return strict JSON with:
           const o = initPayload.focusedOrder;
           try {
             liveSession.sendRealtimeInput({
-              text: `Call ${residentName} right now in natural, native-sounding ${lang}. Sound like a real friendly doorstep phone call—briefly mention the ${o.platform} ${o.paymentType} order from ${o.store} (${o.item}) for ₹${o.amount} flagged because ${o.riskReason ?? "it is from an unknown sender"}, and ask naturally in ${lang} if they ordered it or want you to reject it.`,
+              text: `Call ${residentName} right now in natural, native-sounding ${lang}. Sound like a real friendly doorstep phone call—briefly mention the ${o.platform} ${o.paymentType} order from ${o.store} (${o.item}) for ₹${o.amount} flagged because ${o.riskReason ?? "it is from an unknown sender"}, and ask neutrally in ${lang} whether they want to accept or reject it.`,
             });
           } catch {
             // Session closed concurrently.

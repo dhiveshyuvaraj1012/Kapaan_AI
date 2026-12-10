@@ -335,6 +335,7 @@ export interface HydratedUserState {
   governanceRole: GovernanceRole;
   emergencyStop: boolean;
   consentPreferences: ConsentPreferences;
+  ordersClearedAtMs?: number;
 }
 
 export async function ensureUserAndAddressDocs(
@@ -619,6 +620,7 @@ export async function ensureUserAndAddressDocs(
     governanceRole,
     emergencyStop,
     consentPreferences,
+    ordersClearedAtMs: timestampToMs(aData.ordersClearedAt),
   };
 }
 
@@ -782,6 +784,22 @@ export async function updateProtectedAddressStateInFirestore(
           ? clampStr(state.addressLock.lockedAt, 60)
           : null,
       },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.UPDATE,
+      `protectedAddresses/${uid}`
+    );
+  }
+}
+
+export async function clearOrdersInFirestore(uid: string): Promise<void> {
+  const addressRef = doc(db, "protectedAddresses", uid);
+  try {
+    await updateDoc(addressRef, {
+      ordersClearedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -958,6 +976,7 @@ export interface CollectionSubscriptions {
     blockedSenders: string[];
     policies: PolicyRule[];
     addressLock: AddressLockState;
+    ordersClearedAtMs?: number;
   }) => void;
 }
 
@@ -1019,6 +1038,7 @@ export function subscribeUserCollections(
       const activePoliciesRaw = Array.isArray(d.activePolicies)
         ? (d.activePolicies as string[])
         : [];
+      const clearedMs = timestampToMs(d.ordersClearedAt);
       handlers.onAddressStateUpdate({
         blockedSenders: Array.isArray(d.blockedSenders)
           ? (d.blockedSenders as string[])
@@ -1035,6 +1055,9 @@ export function subscribeUserCollections(
           lockedAt: null,
           ...((d.addressLock as Partial<AddressLockState>) ?? {}),
         },
+        ...(clearedMs > 0 || !docSnap.metadata.hasPendingWrites
+          ? { ordersClearedAtMs: clearedMs }
+          : {}),
       });
     },
     (err) =>
@@ -1048,8 +1071,15 @@ export function subscribeUserCollections(
         .map((docSnap) => {
           const d = docSnap.data() as Record<string, unknown>;
           const holdMs = Number(d.holdExpiresAt ?? 0);
+          const rawCreatedMs = timestampToMs(d.createdAt);
+          const sortMs =
+            rawCreatedMs > 0
+              ? rawCreatedMs
+              : docSnap.metadata.hasPendingWrites
+                ? Date.now()
+                : 0;
           return {
-            _createdMs: timestampToMs(d.createdAt),
+            _createdMs: sortMs,
             order: {
               id: String(d.orderId ?? docSnap.id),
               firestoreId: docSnap.id,
@@ -1086,6 +1116,7 @@ export function subscribeUserCollections(
                   ? d.confirmationState
                   : "awaiting_confirmation",
               holdExpiresAt: holdMs > 0 ? holdMs : null,
+              createdAtMs: rawCreatedMs,
             } satisfies DeliveryOrder,
           };
         })

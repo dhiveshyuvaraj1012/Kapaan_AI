@@ -27,6 +27,7 @@ interface OrdersDashboardProps {
   nowMs: number;
   canAct?: boolean;
   actionInFlight?: boolean;
+  isCallInProgress?: boolean;
   onReviewRiskyOrder: (order: DeliveryOrder) => void;
   onConfirmOrderDecision?: (
     order: DeliveryOrder,
@@ -144,7 +145,8 @@ function renderPlatformStatusLine(order: DeliveryOrder) {
 function renderStatusCell(
   order: DeliveryOrder,
   autoCancelEnabled: boolean,
-  nowMs: number
+  nowMs: number,
+  isCallInProgress: boolean
 ) {
   const platformLine = renderPlatformStatusLine(order);
 
@@ -185,7 +187,9 @@ function renderStatusCell(
         )}
         {remainingSec !== null && (
           <span className="font-[family-name:var(--font-mono)] text-[11px] text-amber-700 tabular-nums whitespace-nowrap">
-            Auto-cancel in {formatRemainingTime(remainingSec)}
+            {isCallInProgress
+              ? "Timer paused during call"
+              : `Auto-cancel in ${formatRemainingTime(remainingSec)}`}
           </span>
         )}
         {platformLine}
@@ -230,6 +234,7 @@ export function OrdersDashboard({
   nowMs,
   canAct = true,
   actionInFlight = false,
+  isCallInProgress = false,
   onReviewRiskyOrder,
   onConfirmOrderDecision,
   onRetryRiskAnalysis,
@@ -510,21 +515,29 @@ export function OrdersDashboard({
               {filteredOrders.map((order) => {
                 const isHighRisk = order.riskLevel === "High";
                 const isHeld = order.status === "Held, waiting for resident";
+                const isTerminal =
+                  order.status === "Verified" ||
+                  order.status === "Delivered" ||
+                  order.status === "Approved" ||
+                  order.status === "Rejected" ||
+                  order.status === "Sender Blocked" ||
+                  order.status === "Auto-Cancelled";
+                const isReviewable = isHighRisk && !isTerminal;
                 const isActive = activeOrderId === order.id;
                 return (
                   <tr
                     key={order.id}
                     onClick={() => {
-                      if (isHighRisk && canAct) {
+                      if (isReviewable && canAct) {
                         onReviewRiskyOrder(order);
                       }
                     }}
                     className={`transition-colors ${
-                      isHighRisk && canAct ? "cursor-pointer" : ""
+                      isReviewable && canAct ? "cursor-pointer" : ""
                     } ${
                       isActive
                         ? "bg-emerald-50/70"
-                        : isHighRisk
+                        : isReviewable
                           ? "bg-red-50/35 hover:bg-red-50/70"
                           : "hover:bg-slate-50/80"
                     }`}
@@ -560,7 +573,7 @@ export function OrdersDashboard({
                           : order.riskReason ?? "Pending analysis"}
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-3">
-                        {isHighRisk && canAct && (
+                        {(isReviewable || isActive) && canAct && (
                           <button
                             type="button"
                             onClick={(e) => {
@@ -638,7 +651,12 @@ export function OrdersDashboard({
                     </td>
 
                     <td className="py-3.5 align-top whitespace-nowrap">
-                      {renderStatusCell(order, autoCancelEnabled, nowMs)}
+                      {renderStatusCell(
+                        order,
+                        autoCancelEnabled,
+                        nowMs,
+                        isCallInProgress
+                      )}
                     </td>
                   </tr>
                 );

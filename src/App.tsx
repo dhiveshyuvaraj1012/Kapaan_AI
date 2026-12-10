@@ -25,7 +25,7 @@ import {
   INITIAL_DELIVERY_ORDERS,
   type AddressLockState,
   type AgentExecutionLogEntry,
-  type ConsentCheckRequest,
+  type ConsentCheckResponse,
   type ConsentDecisionRecordEntry,
   type ConsentPreferences,
   type DeliveryOrder,
@@ -58,6 +58,7 @@ import {
 import { OrdersDashboard } from "./components/OrdersDashboard";
 import { SetupScreen } from "./components/SetupScreen";
 import {
+  clearOrdersInFirestore,
   createDeliveryEventInFirestore,
   ensureUserAndAddressDocs,
   extractFirestoreErrorMessage,
@@ -75,7 +76,6 @@ import {
 } from "./services/firebaseClient";
 import { createSimulatedOrderCandidate } from "./services/deliveryProviders";
 import {
-  checkDelivery,
   confirmDeliveryDecision,
   fetchServerUsageMetrics,
   processDeliveryWithAgent,
@@ -120,6 +120,25 @@ const TERMINAL_STATUSES = new Set<OrderStatus>([
 
 function isTerminalStatus(status: OrderStatus): boolean {
   return TERMINAL_STATUSES.has(status);
+}
+
+function isOrderVisible(
+  order: DeliveryOrder,
+  clearedAtMs: number,
+  hiddenIds: Set<string>
+): boolean {
+  if (hiddenIds.has(order.firestoreId || order.id)) {
+    return false;
+  }
+  if (
+    clearedAtMs > 0 &&
+    typeof order.createdAtMs === "number" &&
+    order.createdAtMs > 0 &&
+    order.createdAtMs <= clearedAtMs
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -255,7 +274,10 @@ export default function App() {
   const lastConsentPlatformRef = useRef<DeliveryPlatform | null>(null);
   const callStatusRef = useRef<string>("idle");
   const hiddenOrderIdsRef = useRef<Set<string>>(new Set());
+  const ordersClearedAtMsRef = useRef<number>(0);
+  const callPausedStartedAtRef = useRef<number | null>(null);
   const inFlightOrderActionsRef = useRef<Set<string>>(new Set());
+  const riskAnalysisInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     ordersRef.current = orders;
@@ -344,6 +366,7 @@ export default function App() {
 
       if (!user) {
         hiddenOrderIdsRef.current.clear();
+        ordersClearedAtMsRef.current = 0;
         setOrders([]);
         setIncidents([]);
         setConsentDecisions([]);
@@ -363,6 +386,7 @@ export default function App() {
       setFirestoreError(null);
       try {
         const hydrated = await ensureUserAndAddressDocs(user);
+        ordersClearedAtMsRef.current = hydrated.ordersClearedAtMs ?? 0;
         setResidentProfile(hydrated.profile);
         setHasCompletedSetup(hydrated.setupCompleted);
         setShowSetup(!hydrated.setupCompleted);
@@ -375,12 +399,31 @@ export default function App() {
         setConsentPreferences(hydrated.consentPreferences);
 
         unsubCollections = subscribeUserCollections(user.uid, {
-          onOrders: (rows) =>
-            setOrders(
-              rows.filter(
-                (r) => !hiddenOrderIdsRef.current.has(r.firestoreId || r.id)
+          onOrders: (rows) => {
+            const maxSeq = parseMaxOrderSequence(rows);
+            if (maxSeq > orderSeqRef.current) {
+              orderSeqRef.current = maxSeq;
+            }
+            const visible = rows.filter((r) =>
+              isOrderVisible(
+                r,
+                ordersClearedAtMsRef.current,
+                hiddenOrderIdsRef.current
               )
-            ),
+            );
+            const inFlightTerminal = new Map<string, DeliveryOrder>();
+            for (const existing of ordersRef.current) {
+              if (
+                inFlightOrderActionsRef.current.has(existing.id) &&
+                isTerminalStatus(existing.status)
+              ) {
+                inFlightTerminal.set(existing.id, existing);
+              }
+            }
+            const merged = visible.map((r) => inFlightTerminal.get(r.id) ?? r);
+            ordersRef.current = merged;
+            setOrders(merged);
+          },
           onIncidents: (rows) =>
             setIncidents((prev) => [
               ...rows,
@@ -420,6 +463,19 @@ export default function App() {
             setBlockedSenders(patch.blockedSenders);
             setPolicies(patch.policies);
             setAddressLock(patch.addressLock);
+            if (typeof patch.ordersClearedAtMs === "number") {
+              ordersClearedAtMsRef.current = patch.ordersClearedAtMs;
+              if (patch.ordersClearedAtMs > 0) {
+                const clearedCutoff = patch.ordersClearedAtMs;
+                setOrders((prev) => {
+                  const next = prev.filter((o) =>
+                    isOrderVisible(o, clearedCutoff, hiddenOrderIdsRef.current)
+                  );
+                  ordersRef.current = next;
+                  return next;
+                });
+              }
+            }
           },
         });
         void refreshServerUsageMetrics();
@@ -536,7 +592,11 @@ export default function App() {
         setRiskError(null);
         return sourceOrders;
       }
+      if (riskAnalysisInFlightRef.current) {
+        return null;
+      }
 
+      riskAnalysisInFlightRef.current = true;
       setAnalyzingRisk(true);
       setRiskError(null);
       try {
@@ -605,6 +665,7 @@ export default function App() {
         setRiskError(msg);
         return null;
       } finally {
+        riskAnalysisInFlightRef.current = false;
         setAnalyzingRisk(false);
       }
     },
@@ -703,6 +764,7 @@ export default function App() {
 
       const uid = firebaseUidRef.current;
       inFlightOrderActionsRef.current.add(order.id);
+      processedTimeoutIdsRef.current.add(order.id);
       setSavingGovernance(true);
       try {
         const agentRes = await confirmDeliveryDecision({
@@ -791,6 +853,10 @@ export default function App() {
           evidence: buildOrderEvidence(order),
         });
       } catch (err) {
+        const current = ordersRef.current.find((o) => o.id === order.id);
+        if (!current || !isTerminalStatus(current.status)) {
+          processedTimeoutIdsRef.current.delete(order.id);
+        }
         reportFirestoreWriteError(
           err,
           `Failed saving ${decision} confirmation for ${order.id}`
@@ -849,12 +915,20 @@ export default function App() {
           );
           if (fuzzy) return fuzzy;
         }
-        if (fallbackToActive && activeOrderRef.current) {
-          return (
-            ordersRef.current.find(
-              (o) => o.id === activeOrderRef.current?.id
-            ) ?? activeOrderRef.current
+        if (fallbackToActive) {
+          if (activeOrderRef.current) {
+            return (
+              ordersRef.current.find(
+                (o) => o.id === activeOrderRef.current?.id
+              ) ?? activeOrderRef.current
+            );
+          }
+          const latestPending = ordersRef.current.find(
+            (o) =>
+              o.status === "Held, waiting for resident" ||
+              o.status === "Pending Review"
           );
+          if (latestPending) return latestPending;
         }
         return undefined;
       };
@@ -866,17 +940,26 @@ export default function App() {
             args.reason ?? "Explicitly approved by resident by voice"
           );
           const matched = findOrder(orderRef);
-          if (matched && !isTerminalStatus(matched.status)) {
-            void handleConfirmOrderDecision(matched, "approve", "voice", reason);
+          if (matched) {
+            if (
+              !isTerminalStatus(matched.status) &&
+              !inFlightOrderActionsRef.current.has(matched.id)
+            ) {
+              void handleConfirmOrderDecision(
+                matched,
+                "approve",
+                "voice",
+                reason
+              );
+            }
           } else if (orderRef) {
             recordDecisionTiming();
             void dispatchPlatformWebhook(orderRef, "approve");
             appendIncident({
               orderId: orderRef,
-              platform: matched?.platform ?? "System",
+              platform: "System",
               action: "Order Approved",
               reason,
-              evidence: buildOrderEvidence(matched),
             });
           }
           break;
@@ -887,8 +970,18 @@ export default function App() {
             args.reason ?? "Explicitly rejected by resident by voice"
           );
           const matched = findOrder(orderRef);
-          if (matched && !isTerminalStatus(matched.status)) {
-            void handleConfirmOrderDecision(matched, "reject", "voice", reason);
+          if (matched) {
+            if (
+              !isTerminalStatus(matched.status) &&
+              !inFlightOrderActionsRef.current.has(matched.id)
+            ) {
+              void handleConfirmOrderDecision(
+                matched,
+                "reject",
+                "voice",
+                reason
+              );
+            }
           } else if (orderRef) {
             recordDecisionTiming();
             const inferredPlatform = inferDeliveryPlatform(
@@ -1074,7 +1167,8 @@ export default function App() {
               const affectedCodOrders = ordersRef.current.filter(
                 (o) =>
                   o.paymentType === "COD" &&
-                  !isTerminalStatus(o.status)
+                  !isTerminalStatus(o.status) &&
+                  !inFlightOrderActionsRef.current.has(o.id)
               );
               for (const affected of affectedCodOrders) {
                 void handleConfirmOrderDecision(
@@ -1217,6 +1311,48 @@ export default function App() {
 
   useEffect(() => {
     callStatusRef.current = status;
+    const isInCall = status === "connecting" || status === "active";
+    if (isInCall) {
+      if (callPausedStartedAtRef.current === null) {
+        callPausedStartedAtRef.current = Date.now();
+      }
+      return;
+    }
+    if (callPausedStartedAtRef.current !== null) {
+      const now = Date.now();
+      const pausedMs = Math.max(0, now - callPausedStartedAtRef.current);
+      callPausedStartedAtRef.current = null;
+      const uid = firebaseUidRef.current;
+      const updatesToPersist: Array<{
+        order: DeliveryOrder;
+        nextExpiry: number;
+      }> = [];
+      const extendHeld = (list: DeliveryOrder[]) =>
+        list.map((o) => {
+          if (
+            o.status !== "Held, waiting for resident" ||
+            o.holdExpiresAt == null ||
+            inFlightOrderActionsRef.current.has(o.id)
+          ) {
+            return o;
+          }
+          const nextExpiry = Math.max(o.holdExpiresAt + pausedMs, now + 8000);
+          updatesToPersist.push({ order: o, nextExpiry });
+          return { ...o, holdExpiresAt: nextExpiry };
+        });
+      const updated = extendHeld(ordersRef.current);
+      ordersRef.current = updated;
+      setOrders(updated);
+      if (uid) {
+        for (const item of updatesToPersist) {
+          if (item.order.firestoreId) {
+            void updateDeliveryEventInFirestore(item.order, {
+              holdExpiresAt: item.nextExpiry,
+            }).catch(() => {});
+          }
+        }
+      }
+    }
   }, [status]);
 
   useEffect(() => {
@@ -1278,6 +1414,13 @@ export default function App() {
       setNowMs(now);
 
       if (
+        callStatusRef.current === "active" ||
+        callStatusRef.current === "connecting"
+      ) {
+        return;
+      }
+
+      if (
         !residentProfileRef.current.rules.autoCancelOnTimeout ||
         emergencyStopRef.current
       ) {
@@ -1289,7 +1432,8 @@ export default function App() {
           o.status === "Held, waiting for resident" &&
           o.holdExpiresAt != null &&
           now >= o.holdExpiresAt &&
-          !processedTimeoutIdsRef.current.has(o.id)
+          !processedTimeoutIdsRef.current.has(o.id) &&
+          !inFlightOrderActionsRef.current.has(o.id)
       );
 
       if (expiredOrders.length === 0) return;
@@ -1299,19 +1443,20 @@ export default function App() {
       }
 
       const expiredSet = new Set(expiredOrders.map((o) => o.id));
-      setOrders((prev) =>
-        prev.map((o) =>
+      const applyTimeout = (list: DeliveryOrder[]) =>
+        list.map((o) =>
           expiredSet.has(o.id)
             ? {
                 ...o,
-                status: "Auto-Cancelled",
-                platformStatus: "cancelled",
-                confirmationState: "confirmed",
+                status: "Auto-Cancelled" as const,
+                platformStatus: "cancelled" as const,
+                confirmationState: "confirmed" as const,
                 holdExpiresAt: null,
               }
             : o
-        )
-      );
+        );
+      ordersRef.current = applyTimeout(ordersRef.current);
+      setOrders((prev) => applyTimeout(prev));
 
       const uid = firebaseUidRef.current;
       for (const expired of expiredOrders) {
@@ -1478,14 +1623,7 @@ export default function App() {
           riskReason: "Evaluating via Kaapaan AI agent...",
         };
 
-        const [consentResult, agentResult, prewarmed] = await Promise.all([
-          checkDelivery(consentRequest as ConsentCheckRequest, {
-            residentProfile: residentProfileRef.current,
-            policies: policiesRef.current,
-            blockedSenders: blockedSendersRef.current,
-            addressLock: addressLockRef.current,
-            recentOrders: ordersRef.current,
-          }),
+        const [agentResult, prewarmed] = await Promise.all([
           processDeliveryWithAgent({
             deliveryEvent: candidateEvent,
             residentProfile: residentProfileRef.current,
@@ -1501,6 +1639,19 @@ export default function App() {
           }),
           prewarmPromise,
         ]);
+
+        const consentResult: ConsentCheckResponse = {
+          decision: agentResult.finalDecision,
+          risk: agentResult.riskLevel,
+          reason: agentResult.riskReason,
+          simulated: agentResult.simulated,
+          usage: {
+            modelName: agentResult.usage.modelName,
+            promptTokens: agentResult.usage.promptTokens,
+            outputTokens: agentResult.usage.outputTokens,
+            latencyMs: agentResult.usage.latencyMs,
+          },
+        };
 
         lastConsentPlatformRef.current = null;
         upsertServerUsageMetric(agentResult.usageMetric);
@@ -1657,16 +1808,23 @@ export default function App() {
       setRiskError("Auditor role is read-only.");
       return;
     }
+    const uid = firebaseUidRef.current;
     for (const o of ordersRef.current) {
       hiddenOrderIdsRef.current.add(o.firestoreId || o.id);
+      processedTimeoutIdsRef.current.add(o.id);
     }
-    processedTimeoutIdsRef.current.clear();
     sentWebhookOrderIdsRef.current.clear();
+    lastConsentPlatformRef.current = null;
     ordersRef.current = [];
     setOrders([]);
     setRiskError(null);
     setMicNotice(null);
-  }, []);
+    if (uid) {
+      void clearOrdersInFirestore(uid).catch((e) =>
+        reportFirestoreWriteError(e, "Failed clearing delivery orders")
+      );
+    }
+  }, [reportFirestoreWriteError]);
 
   const handleSaveSetup = useCallback(
     async (nextProfile: ResidentProfile) => {
@@ -1681,6 +1839,18 @@ export default function App() {
         emergencyStop: emergencyStopRef.current,
         consentPreferences: consentPrefsRef.current,
       };
+      const prevProfile = residentProfileRef.current;
+      const riskRulesChanged =
+        JSON.stringify(prevProfile.trustedSenders) !==
+          JSON.stringify(hydratedProfile.trustedSenders) ||
+        JSON.stringify(prevProfile.trustedStores) !==
+          JSON.stringify(hydratedProfile.trustedStores) ||
+        JSON.stringify(prevProfile.rules) !==
+          JSON.stringify(hydratedProfile.rules);
+      const hasMutableOrders = ordersRef.current.some(
+        (o) => !isTerminalStatus(o.status)
+      );
+
       setResidentProfile(hydratedProfile);
       setHasCompletedSetup(true);
       setShowSetup(false);
@@ -1699,11 +1869,13 @@ export default function App() {
           reportFirestoreWriteError(err, "Unable to save setup to Cloud Firestore");
         }
       }
-      void runRiskAnalysis(
-        ordersRef.current,
-        hydratedProfile,
-        policiesRef.current
-      );
+      if (riskRulesChanged && hasMutableOrders) {
+        void runRiskAnalysis(
+          ordersRef.current,
+          hydratedProfile,
+          policiesRef.current
+        );
+      }
     },
     [reportFirestoreWriteError, runRiskAnalysis]
   );
@@ -2504,6 +2676,7 @@ export default function App() {
                   nowMs={nowMs}
                   canAct={canMutate}
                   actionInFlight={savingGovernance}
+                  isCallInProgress={isCallActive || isConnecting}
                   onReviewRiskyOrder={handleReviewRiskyOrder}
                   onConfirmOrderDecision={(order, decision) =>
                     void handleConfirmOrderDecision(

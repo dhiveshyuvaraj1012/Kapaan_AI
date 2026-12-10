@@ -234,7 +234,7 @@ export function getIntegrationInventory(): IntegrationInventoryItem[] {
     },
     {
       id: "gemini-agent",
-      name: "Gemini Autonomous Agent (gemini-3.1-flash-lite / gemini-4-hydrogen)",
+      name: "Gemini Autonomous Agent (gemini-3.5-flash-lite / gemini-4-hydrogen)",
       category: "Reasoning & Tool Calling",
       status: "connected",
       detail:

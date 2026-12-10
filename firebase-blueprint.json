@@ -170,6 +170,11 @@
           "type": "object",
           "description": "Current address lockdown state."
         },
+        "ordersClearedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last resident Clear All Orders action so cleared deliveries stay hidden across reloads."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

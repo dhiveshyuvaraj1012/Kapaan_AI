@@ -109,6 +109,7 @@ export interface DeliveryOrder {
   riskReason?: string;
   confirmationState?: ConfirmationState;
   holdExpiresAt?: number | null;
+  createdAtMs?: number;
 }
 
 export interface ProtectionRules {

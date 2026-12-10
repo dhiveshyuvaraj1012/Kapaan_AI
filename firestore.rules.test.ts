@@ -262,8 +262,12 @@ function isValidProtectedAddress(
     "createdAt",
     "updatedAt",
   ];
+  const allowed = new Set([...required, "ordersClearedAt"]);
+  const keys = Object.keys(data);
   return (
-    hasExactKeys(data, required) &&
+    required.every((k) => Object.hasOwn(data, k)) &&
+    keys.every((k) => allowed.has(k)) &&
+    (!("ordersClearedAt" in data) || isTimestamp(data.ordersClearedAt)) &&
     data.userId === addressId &&
     data.userId === auth.uid &&
     isValidString(data.address, 5, 240) &&
@@ -535,6 +539,8 @@ function evaluateRule(params: {
         isOwner(auth, docId) &&
         Boolean(incoming) &&
         isValidProtectedAddress(incoming!, docId, auth!) &&
+        (!("ordersClearedAt" in incoming!) ||
+          incoming!.ordersClearedAt === REQUEST_TIME) &&
         incoming!.createdAt === REQUEST_TIME &&
         incoming!.updatedAt === REQUEST_TIME
       );
@@ -557,8 +563,10 @@ function evaluateRule(params: {
         "activePolicies",
         "rules",
         "addressLock",
+        "ordersClearedAt",
         "updatedAt",
       ]);
+      const changed = existing && incoming ? affectedKeys(existing, incoming) : [];
       return (
         isValidId(docId) &&
         isOwner(auth, docId) &&
@@ -567,7 +575,10 @@ function evaluateRule(params: {
         isValidProtectedAddress(incoming!, docId, auth!) &&
         incoming!.createdAt === existing!.createdAt &&
         incoming!.updatedAt === REQUEST_TIME &&
-        affectedKeys(existing!, incoming!).every((k) => allowedAffected.has(k))
+        (!("ordersClearedAt" in existing!) || "ordersClearedAt" in incoming!) &&
+        (!changed.includes("ordersClearedAt") ||
+          incoming!.ordersClearedAt === REQUEST_TIME) &&
+        changed.every((k) => allowedAffected.has(k))
       );
     }
     return false;
@@ -1622,6 +1633,42 @@ export const FIRESTORE_RULES_TESTS: RulesTestCase[] = [
           incoming: makeAddressDoc(ALICE.uid, { createdAt: PAST_TS, updatedAt: REQUEST_TIME }),
         }),
         true
+      );
+
+      // Persisting Clear All timestamp with serverTimestamp() succeeds; client-forged past timestamp fails
+      const savedAddress = makeAddressDoc(ALICE.uid, {
+        createdAt: PAST_TS,
+        updatedAt: PAST_TS,
+      });
+      assert.equal(
+        evaluateRule({
+          collection: "protectedAddresses",
+          docId: ALICE.uid,
+          op: "update",
+          auth: ALICE,
+          existing: savedAddress,
+          incoming: {
+            ...savedAddress,
+            ordersClearedAt: REQUEST_TIME,
+            updatedAt: REQUEST_TIME,
+          },
+        }),
+        true
+      );
+      assert.equal(
+        evaluateRule({
+          collection: "protectedAddresses",
+          docId: ALICE.uid,
+          op: "update",
+          auth: ALICE,
+          existing: savedAddress,
+          incoming: {
+            ...savedAddress,
+            ordersClearedAt: PAST_TS,
+            updatedAt: REQUEST_TIME,
+          },
+        }),
+        false
       );
 
       // 4. Create held delivery event -> update riskLevel while held -> approve cleanly
