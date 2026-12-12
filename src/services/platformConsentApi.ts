@@ -8,7 +8,9 @@ import {
   type ConsentDecision,
   type ConsentPreferences,
   type DeliveryOrder,
+  type DeliveryPlatform,
   type GovernanceRole,
+  type IncidentEntry,
   type OrderStatus,
   type PlatformStatus,
   type PlatformWebhookPayload,
@@ -211,4 +213,104 @@ export async function fetchServerUsageMetrics(): Promise<UsageMetricEntry[]> {
 
   const data = (await response.json()) as { metrics?: UsageMetricEntry[] };
   return Array.isArray(data.metrics) ? data.metrics : [];
+}
+
+export async function fetchServerIncidents(): Promise<IncidentEntry[]> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/incidents", {
+    method: "GET",
+    headers,
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as { incidents?: IncidentEntry[] };
+  return Array.isArray(data.incidents) ? data.incidents : [];
+}
+
+export async function recordServerIncident(payload: {
+  orderId: string;
+  platform?: DeliveryPlatform | "System";
+  action: string;
+  reason: string;
+  evidence?: string;
+  complaintDraft?: string;
+  piiMaskingEnabled?: boolean;
+}): Promise<IncidentEntry> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/incidents", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as {
+    incident?: IncidentEntry;
+    error?: string;
+  };
+  if (!response.ok || !data.incident) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data.incident;
+}
+
+export async function fetchServerAgentLogs(): Promise<AgentExecutionLogEntry[]> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/agent-logs", {
+    method: "GET",
+    headers,
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as { logs?: AgentExecutionLogEntry[] };
+  return Array.isArray(data.logs) ? data.logs : [];
+}
+
+export async function generateIncidentComplaintDraft(payload: {
+  incidentId?: string;
+  orderId: string;
+  platform?: DeliveryPlatform | "System";
+  action: string;
+  reason: string;
+  evidence?: string;
+  residentName?: string;
+  address?: string;
+}): Promise<string> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/incidents/complaint-draft", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as {
+    complaintDraft?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.complaintDraft) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data.complaintDraft;
+}
+
+export async function enforceRetentionPolicy(
+  retentionDays: 7 | 30 | 90
+): Promise<{ prunedCount: number; cutoffIso: string }> {
+  const headers = await getAuthorizedJsonHeaders();
+  const response = await fetch("/api/governance/enforce-retention", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ retentionDays }),
+  });
+  const data = (await response.json()) as {
+    prunedCount?: number;
+    cutoffIso?: string;
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return {
+    prunedCount: Number(data.prunedCount ?? 0),
+    cutoffIso: data.cutoffIso ?? new Date().toISOString(),
+  };
 }

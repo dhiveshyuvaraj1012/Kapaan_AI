@@ -152,6 +152,7 @@ export interface IncidentEntry {
   reason: string;
   evidence?: string;
   complaintDraft?: string;
+  createdAtMs?: number;
 }
 
 export interface PolicyRule {
@@ -182,6 +183,7 @@ export interface AgentExecutionLogEntry {
   piiMasked: boolean;
   simulatedPlatform: boolean;
   createdAtLabel: string;
+  createdAtMs?: number;
 }
 
 export interface ConsentDecisionRecordEntry {

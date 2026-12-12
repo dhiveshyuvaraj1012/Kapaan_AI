@@ -3,6 +3,7 @@ import type {
   ConsentCheckResponse,
   DeliveryOrder,
   DeliveryPlatform,
+  PaymentType,
   PlatformWebhookPayload,
   PlatformWebhookResponse,
   ProviderMode,
@@ -194,6 +195,69 @@ export function createSimulatedOrderCandidate(
       time,
       eta: "Arriving in 10 mins",
       confirmationState: "awaiting_confirmation",
+    },
+    consentRequest,
+  };
+}
+
+export interface CustomOrderInput {
+  platform: DeliveryPlatform;
+  store: string;
+  sender: string;
+  item: string;
+  amount: number;
+  paymentType: PaymentType;
+}
+
+export function createCustomOrderCandidate(
+  input: CustomOrderInput & { orderId: string; address: string }
+): {
+  orderDraft: Omit<DeliveryOrder, "status" | "platformStatus" | "consentDecision">;
+  consentRequest: ConsentCheckRequest;
+} {
+  const adapter = DELIVERY_PROVIDERS[input.platform] ?? DELIVERY_PROVIDERS.Other;
+  const store = input.store.trim() || `${input.platform} Merchant`;
+  const sender = input.sender.trim() || "Unknown sender";
+  const item = input.item.trim() || `${input.paymentType} Parcel`;
+  const amount =
+    Number.isFinite(input.amount) && input.amount >= 0
+      ? Math.round(input.amount)
+      : 0;
+  const time = new Date().toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  const baseConsentRequest = adapter.normalizeIncomingEvent({
+    id: input.orderId,
+    store,
+    sender,
+    item,
+    amount,
+    time,
+    address: input.address,
+  });
+
+  const consentRequest: ConsentCheckRequest = {
+    ...baseConsentRequest,
+    payment: input.paymentType,
+  };
+
+  return {
+    orderDraft: {
+      id: input.orderId,
+      orderId: input.orderId,
+      platform: input.platform,
+      providerMode: adapter.mode,
+      store,
+      sender,
+      item,
+      amount,
+      paymentType: input.paymentType,
+      time,
+      eta: "Arriving in 10 mins",
+      confirmationState:
+        input.paymentType === "COD" ? "awaiting_confirmation" : "not_required",
     },
     consentRequest,
   };

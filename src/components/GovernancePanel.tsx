@@ -28,6 +28,9 @@ interface GovernancePanelProps {
   agentLogs: AgentExecutionLogEntry[];
   consentDecisions: ConsentDecisionRecordEntry[];
   savingGovernance: boolean;
+  retentionFilteredCount?: number;
+  retentionNotice?: string | null;
+  onEnforceRetention?: () => void;
   onChangeRole: (role: GovernanceRole) => void;
   onToggleEmergencyStop: () => void;
   onUpdateConsentPreferences: (next: ConsentPreferences) => void;
@@ -82,6 +85,9 @@ export function GovernancePanel({
   agentLogs,
   consentDecisions,
   savingGovernance,
+  retentionFilteredCount = 0,
+  retentionNotice = null,
+  onEnforceRetention,
   onChangeRole,
   onToggleEmergencyStop,
   onUpdateConsentPreferences,
@@ -346,32 +352,58 @@ export function GovernancePanel({
               />
             </label>
 
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/50">
-              <span className="text-xs font-medium text-slate-800">
-                Log retention window
-              </span>
-              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                {([7, 30, 90] as const).map((days) => (
-                  <button
-                    key={days}
-                    type="button"
-                    disabled={isAuditor || savingGovernance}
-                    onClick={() =>
-                      onUpdateConsentPreferences({
-                        ...consentPreferences,
-                        retentionDays: days,
-                      })
-                    }
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
-                      consentPreferences.retentionDays === days
-                        ? "bg-white text-slate-900 shadow-sm"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    {days}d
-                  </button>
-                ))}
+            <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="text-xs font-medium text-slate-800 block">
+                    Log retention window
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {retentionFilteredCount > 0
+                      ? `${retentionFilteredCount} older ${retentionFilteredCount === 1 ? "record" : "records"} hidden beyond ${consentPreferences.retentionDays}d`
+                      : `Showing records within last ${consentPreferences.retentionDays} days`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    {([7, 30, 90] as const).map((days) => (
+                      <button
+                        key={days}
+                        type="button"
+                        disabled={isAuditor || savingGovernance}
+                        onClick={() =>
+                          onUpdateConsentPreferences({
+                            ...consentPreferences,
+                            retentionDays: days,
+                          })
+                        }
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          consentPreferences.retentionDays === days
+                            ? "bg-white text-slate-900 shadow-sm"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        {days}d
+                      </button>
+                    ))}
+                  </div>
+                  {onEnforceRetention && (
+                    <button
+                      type="button"
+                      disabled={isAuditor || savingGovernance}
+                      onClick={onEnforceRetention}
+                      className="px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 cursor-pointer whitespace-nowrap"
+                    >
+                      Apply retention
+                    </button>
+                  )}
+                </div>
               </div>
+              {retentionNotice && (
+                <div className="text-[11px] text-[#0D6E52] font-medium">
+                  {retentionNotice}
+                </div>
+              )}
             </div>
           </div>
         </section>

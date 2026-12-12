@@ -1,7 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import {
   Ban,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Package,
   PhoneCall,
@@ -9,11 +11,18 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   AlertTriangle,
   XCircle,
 } from "lucide-react";
-import type { DeliveryOrder, DeliveryPlatform } from "../data/mockOrders";
+import type {
+  DeliveryOrder,
+  DeliveryPlatform,
+  PaymentType,
+} from "../data/mockOrders";
+import type { CustomOrderInput } from "../services/deliveryProviders";
 
 type RiskFilter = "all" | "low" | "high";
 
@@ -23,6 +32,7 @@ interface OrdersDashboardProps {
   riskError: string | null;
   activeOrderId?: string | null;
   blockedSenders: string[];
+  trustedSenders?: string[];
   autoCancelEnabled: boolean;
   nowMs: number;
   canAct?: boolean;
@@ -35,6 +45,10 @@ interface OrdersDashboardProps {
   ) => void;
   onRetryRiskAnalysis: () => void;
   onSimulateOrder: (platform: DeliveryPlatform) => void;
+  onSimulateCustomOrder?: (input: CustomOrderInput) => void;
+  onUnblockSender?: (sender: string) => void;
+  onTrustSender?: (sender: string, order: DeliveryOrder) => void;
+  onBlockSender?: (sender: string, order: DeliveryOrder) => void;
   onClearOrders: () => void;
 }
 
@@ -230,6 +244,7 @@ export function OrdersDashboard({
   riskError,
   activeOrderId,
   blockedSenders,
+  trustedSenders = [],
   autoCancelEnabled,
   nowMs,
   canAct = true,
@@ -239,10 +254,47 @@ export function OrdersDashboard({
   onConfirmOrderDecision,
   onRetryRiskAnalysis,
   onSimulateOrder,
+  onSimulateCustomOrder,
+  onUnblockSender,
+  onTrustSender,
+  onBlockSender,
   onClearOrders,
 }: OrdersDashboardProps) {
   const [filter, setFilter] = useState<RiskFilter>("all");
   const [query, setQuery] = useState("");
+  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [showBlockedList, setShowBlockedList] = useState(false);
+
+  const [customPlatform, setCustomPlatform] = useState<DeliveryPlatform>("Amazon");
+  const [customPayment, setCustomPayment] = useState<PaymentType>("COD");
+  const [customAmount, setCustomAmount] = useState("1499");
+  const [customStore, setCustomStore] = useState("Unlisted Gadget Store");
+  const [customSender, setCustomSender] = useState("Unknown sender (+91 ••••8819)");
+  const [customItem, setCustomItem] = useState("Unrequested Electronics COD Box");
+
+  const trustedSet = useMemo(
+    () => new Set(trustedSenders.map((s) => s.trim().toLowerCase())),
+    [trustedSenders]
+  );
+  const blockedSet = useMemo(
+    () => new Set(blockedSenders.map((s) => s.trim().toLowerCase())),
+    [blockedSenders]
+  );
+
+  const handleCustomSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!onSimulateCustomOrder || !canAct) return;
+    const parsedAmount = Number(customAmount);
+    onSimulateCustomOrder({
+      platform: customPlatform,
+      paymentType: customPayment,
+      amount: Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : 0,
+      store: customStore.trim() || `${customPlatform} Merchant`,
+      sender: customSender.trim() || "Unknown sender",
+      item: customItem.trim() || `${customPayment} Parcel`,
+    });
+    setShowCustomForm(false);
+  };
 
   const counts = useMemo(() => {
     const low = orders.filter((o) => o.riskLevel === "Low").length;
@@ -390,7 +442,175 @@ export function OrdersDashboard({
               <span>{platform}</span>
             </button>
           ))}
+          {onSimulateCustomOrder && (
+            <button
+              type="button"
+              disabled={!canAct}
+              onClick={() => setShowCustomForm((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                showCustomForm
+                  ? "border-[#0D6E52] bg-emerald-50 text-[#0D6E52]"
+                  : "border-slate-200 bg-white hover:bg-slate-50 text-slate-800"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Custom order test</span>
+            </button>
+          )}
+          {blockedSenders.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowBlockedList((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/70 text-red-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer ml-auto"
+            >
+              <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Blocked senders ({blockedSenders.length})</span>
+              {showBlockedList ? (
+                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
         </div>
+
+        {showCustomForm && onSimulateCustomOrder && (
+          <form
+            onSubmit={handleCustomSubmit}
+            className="p-4 rounded-xl border border-slate-200 bg-slate-50/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+          >
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Platform
+              </label>
+              <select
+                value={customPlatform}
+                onChange={(e) =>
+                  setCustomPlatform(e.target.value as DeliveryPlatform)
+                }
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              >
+                {SIMULATE_PLATFORMS.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Payment
+              </label>
+              <select
+                value={customPayment}
+                onChange={(e) =>
+                  setCustomPayment(e.target.value as PaymentType)
+                }
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              >
+                <option value="COD">COD</option>
+                <option value="Prepaid">Prepaid</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Amount (₹)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={200000}
+                value={customAmount}
+                onChange={(e) => setCustomAmount(e.target.value)}
+                required
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Store
+              </label>
+              <input
+                type="text"
+                maxLength={100}
+                value={customStore}
+                onChange={(e) => setCustomStore(e.target.value)}
+                placeholder="Store name"
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Sender
+              </label>
+              <input
+                type="text"
+                maxLength={100}
+                value={customSender}
+                onChange={(e) => setCustomSender(e.target.value)}
+                placeholder="Sender ID or phone"
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4">
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Item description
+              </label>
+              <input
+                type="text"
+                maxLength={140}
+                value={customItem}
+                onChange={(e) => setCustomItem(e.target.value)}
+                placeholder="Parcel or food item"
+                className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#0D6E52]"
+              />
+            </div>
+            <div className="lg:col-span-2 flex items-center gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => setShowCustomForm(false)}
+                className="h-9 px-3 text-xs font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!canAct || analyzingRisk}
+                className="h-9 px-4 text-xs font-medium rounded-lg bg-[#0D6E52] hover:bg-[#0A5740] disabled:opacity-50 text-white cursor-pointer whitespace-nowrap"
+              >
+                Run agent screening
+              </button>
+            </div>
+          </form>
+        )}
+
+        {showBlockedList && blockedSenders.length > 0 && (
+          <div className="p-3.5 rounded-xl border border-red-200/80 bg-red-50/40 space-y-2">
+            <div className="text-xs font-semibold text-red-900">
+              Blocked senders at this protected address
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {blockedSenders.map((sender) => (
+                <div
+                  key={sender}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-red-200 bg-white text-xs text-slate-800"
+                >
+                  <span>{sender}</span>
+                  {onUnblockSender && (
+                    <button
+                      type="button"
+                      disabled={!canAct}
+                      onClick={() => onUnblockSender(sender)}
+                      className="text-[11px] font-medium text-[#0D6E52] hover:text-[#0A5740] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      Unblock
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {riskError && (
@@ -618,6 +838,42 @@ export function OrdersDashboard({
                             </button>
                           </>
                         )}
+                        {onTrustSender &&
+                          canAct &&
+                          order.sender !== "Unwanted Delivery Report" &&
+                          !trustedSet.has(order.sender.toLowerCase()) &&
+                          order.status !== "Rejected" &&
+                          order.status !== "Sender Blocked" &&
+                          order.status !== "Auto-Cancelled" && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onTrustSender(order.sender, order);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-[#0D6E52] cursor-pointer whitespace-nowrap"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Trust sender</span>
+                            </button>
+                          )}
+                        {onBlockSender &&
+                          canAct &&
+                          !actionInFlight &&
+                          order.sender !== "Unwanted Delivery Report" &&
+                          !blockedSet.has(order.sender.toLowerCase()) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onBlockSender(order.sender, order);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-red-700 cursor-pointer whitespace-nowrap"
+                            >
+                              <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Block sender</span>
+                            </button>
+                          )}
                       </div>
                     </td>
 

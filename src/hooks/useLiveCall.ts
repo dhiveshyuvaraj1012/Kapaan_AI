@@ -234,6 +234,43 @@ function createAudioContext(sampleRate: number): AudioContext {
   return ctx;
 }
 
+export function playIncomingCallChime(ctx?: AudioContext): void {
+  try {
+    const audioCtx = ctx ?? createAudioContext(OUTPUT_SAMPLE_RATE);
+    const shouldClose = !ctx;
+    if (audioCtx.state === "suspended") {
+      void audioCtx.resume().catch(() => {});
+    }
+    const now = audioCtx.currentTime;
+    const pulseOffsets = [0, 0.24];
+    for (const offset of pulseOffsets) {
+      const startAt = now + offset;
+      const stopAt = startAt + 0.16;
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(0.0001, startAt);
+      gain.gain.exponentialRampToValueAtTime(0.05, startAt + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt);
+      gain.connect(audioCtx.destination);
+
+      for (const freq of [440, 480]) {
+        const osc = audioCtx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, startAt);
+        osc.connect(gain);
+        osc.start(startAt);
+        osc.stop(stopAt + 0.01);
+      }
+    }
+    if (shouldClose) {
+      window.setTimeout(() => {
+        audioCtx.close().catch(() => {});
+      }, 650);
+    }
+  } catch {
+    // Ignore WebAudio restrictions in restricted environments.
+  }
+}
+
 export function releasePrewarmedAudio(audio: PrewarmedAudio | null | undefined): void {
   if (!audio) return;
   for (const track of audio.stream.getTracks()) {
@@ -727,6 +764,24 @@ export function useLiveCall(hookOptions?: UseLiveCallOptions) {
         analyser.fftSize = 256;
         analyser.connect(outputCtx.destination);
         outputAnalyserRef.current = analyser;
+
+        if (options?.focusedOrder) {
+          playIncomingCallChime(outputCtx);
+          if (
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted" &&
+            typeof document !== "undefined" &&
+            document.hidden
+          ) {
+            try {
+              new Notification(`Kaapaan AI: ${options.focusedOrder.platform} COD Review`, {
+                body: `₹${options.focusedOrder.amount.toLocaleString("en-IN")} from ${options.focusedOrder.store} awaiting doorstep consent.`,
+              });
+            } catch {
+              // Ignore Notification errors if unsupported in embedded frame.
+            }
+          }
+        }
 
         const source = inputCtx.createMediaStreamSource(stream);
         const processor = inputCtx.createScriptProcessor(2048, 1, 1);

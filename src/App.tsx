@@ -74,11 +74,20 @@ import {
   updateGovernanceSettingsInFirestore,
   updateProtectedAddressStateInFirestore,
 } from "./services/firebaseClient";
-import { createSimulatedOrderCandidate } from "./services/deliveryProviders";
+import {
+  createCustomOrderCandidate,
+  createSimulatedOrderCandidate,
+  type CustomOrderInput,
+} from "./services/deliveryProviders";
 import {
   confirmDeliveryDecision,
+  enforceRetentionPolicy,
+  fetchServerAgentLogs,
+  fetchServerIncidents,
   fetchServerUsageMetrics,
+  generateIncidentComplaintDraft,
   processDeliveryWithAgent,
+  recordServerIncident,
   sendPlatformWebhook,
 } from "./services/platformConsentApi";
 
@@ -207,18 +216,43 @@ export default function App() {
   const [analyzingRisk, setAnalyzingRisk] = useState<boolean>(false);
   const [riskError, setRiskError] = useState<string | null>(null);
   const [firestoreError, setFirestoreError] = useState<string | null>(null);
-  const [incidents, setIncidents] = useState<IncidentEntry[]>([]);
+  const [firestoreIncidents, setFirestoreIncidents] = useState<IncidentEntry[]>(
+    []
+  );
+  const [serverIncidents, setServerIncidents] = useState<IncidentEntry[]>([]);
+  const [localIncidents, setLocalIncidents] = useState<IncidentEntry[]>([]);
+  const [complaintDraftById, setComplaintDraftById] = useState<
+    Record<string, string>
+  >({});
+  const [draftingIncidentId, setDraftingIncidentId] = useState<string | null>(
+    null
+  );
+  const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
   const [consentDecisions, setConsentDecisions] = useState<
     ConsentDecisionRecordEntry[]
   >([]);
-  const [agentLogs, setAgentLogs] = useState<AgentExecutionLogEntry[]>([]);
+  const [firestoreAgentLogs, setFirestoreAgentLogs] = useState<
+    AgentExecutionLogEntry[]
+  >([]);
+  const [serverAgentLogs, setServerAgentLogs] = useState<
+    AgentExecutionLogEntry[]
+  >([]);
   const [firestoreUsageMetrics, setFirestoreUsageMetrics] = useState<
     UsageMetricEntry[]
   >([]);
   const [serverUsageMetrics, setServerUsageMetrics] = useState<
     UsageMetricEntry[]
   >([]);
-  const usageMetrics = useMemo(() => {
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const retentionCutoffMs = useMemo(
+    () =>
+      nowMs - consentPreferences.retentionDays * 24 * 60 * 60 * 1000,
+    [consentPreferences.retentionDays, nowMs]
+  );
+
+  const allUsageMetrics = useMemo(() => {
     const merged = new Map<string, UsageMetricEntry>();
     for (const item of serverUsageMetrics) {
       merged.set(item.id, item);
@@ -230,6 +264,104 @@ export default function App() {
       (a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)
     );
   }, [firestoreUsageMetrics, serverUsageMetrics]);
+
+  const usageMetrics = useMemo(
+    () =>
+      allUsageMetrics.filter(
+        (m) =>
+          typeof m.createdAtMs !== "number" ||
+          m.createdAtMs <= 0 ||
+          m.createdAtMs >= retentionCutoffMs
+      ),
+    [allUsageMetrics, retentionCutoffMs]
+  );
+
+  const allIncidents = useMemo(() => {
+    const merged = new Map<string, IncidentEntry>();
+    for (const item of serverIncidents) {
+      merged.set(item.id, item);
+    }
+    for (const item of firestoreIncidents) {
+      const existing = merged.get(item.id);
+      merged.set(item.id, {
+        ...existing,
+        ...item,
+        complaintDraft: item.complaintDraft ?? existing?.complaintDraft,
+        createdAtMs: item.createdAtMs ?? existing?.createdAtMs,
+      });
+    }
+    for (const item of localIncidents) {
+      merged.set(item.id, item);
+    }
+    return Array.from(merged.values())
+      .map((item) =>
+        complaintDraftById[item.id]
+          ? { ...item, complaintDraft: complaintDraftById[item.id] }
+          : item
+      )
+      .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+  }, [
+    complaintDraftById,
+    firestoreIncidents,
+    localIncidents,
+    serverIncidents,
+  ]);
+
+  const incidents = useMemo(
+    () =>
+      allIncidents.filter(
+        (item) =>
+          typeof item.createdAtMs !== "number" ||
+          item.createdAtMs <= 0 ||
+          item.createdAtMs >= retentionCutoffMs
+      ),
+    [allIncidents, retentionCutoffMs]
+  );
+
+  const allAgentLogs = useMemo(() => {
+    const merged = new Map<string, AgentExecutionLogEntry>();
+    for (const item of serverAgentLogs) {
+      merged.set(item.id, item);
+    }
+    for (const item of firestoreAgentLogs) {
+      const existing = merged.get(item.id);
+      merged.set(item.id, {
+        ...existing,
+        ...item,
+        createdAtMs: item.createdAtMs ?? existing?.createdAtMs,
+      });
+    }
+    return Array.from(merged.values()).sort(
+      (a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)
+    );
+  }, [firestoreAgentLogs, serverAgentLogs]);
+
+  const agentLogs = useMemo(
+    () =>
+      allAgentLogs.filter(
+        (item) =>
+          typeof item.createdAtMs !== "number" ||
+          item.createdAtMs <= 0 ||
+          item.createdAtMs >= retentionCutoffMs
+      ),
+    [allAgentLogs, retentionCutoffMs]
+  );
+
+  const retentionFilteredCount = useMemo(
+    () =>
+      allIncidents.length -
+      incidents.length +
+      (allAgentLogs.length - agentLogs.length) +
+      (allUsageMetrics.length - usageMetrics.length),
+    [
+      agentLogs.length,
+      allAgentLogs.length,
+      allIncidents.length,
+      allUsageMetrics.length,
+      incidents.length,
+      usageMetrics.length,
+    ]
+  );
 
   const [policies, setPolicies] = useState<PolicyRule[]>([]);
   const [blockedSenders, setBlockedSenders] = useState<string[]>([]);
@@ -244,7 +376,6 @@ export default function App() {
     null
   );
   const [lastCallCostUsd, setLastCallCostUsd] = useState<number>(0);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [integrationSnapshot, setIntegrationSnapshot] =
     useState<LatestIntegrationSnapshot>({
@@ -344,11 +475,38 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (activeTab === "economics" && firebaseUser) {
-      void refreshServerUsageMetrics();
+  const refreshServerIncidentsAndLogs = useCallback(async () => {
+    if (!firebaseUidRef.current) return;
+    try {
+      const [incRows, logRows] = await Promise.all([
+        fetchServerIncidents(),
+        fetchServerAgentLogs(),
+      ]);
+      setServerIncidents(incRows);
+      setServerAgentLogs(logRows);
+      if (incRows.length > 0) {
+        setLocalIncidents((prev) =>
+          prev.filter((item) => !item.id.startsWith("voice-inc-"))
+        );
+      }
+    } catch (err) {
+      console.warn("Unable to load server incidents/logs:", err);
     }
-  }, [activeTab, firebaseUser, refreshServerUsageMetrics]);
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    if (activeTab === "economics") {
+      void refreshServerUsageMetrics();
+    } else if (activeTab === "guardian" || activeTab === "governance") {
+      void refreshServerIncidentsAndLogs();
+    }
+  }, [
+    activeTab,
+    firebaseUser,
+    refreshServerIncidentsAndLogs,
+    refreshServerUsageMetrics,
+  ]);
 
   // Subscribe to Firebase Authentication & Cloud Firestore collections
   useEffect(() => {
@@ -368,9 +526,14 @@ export default function App() {
         hiddenOrderIdsRef.current.clear();
         ordersClearedAtMsRef.current = 0;
         setOrders([]);
-        setIncidents([]);
+        setFirestoreIncidents([]);
+        setServerIncidents([]);
+        setLocalIncidents([]);
+        setComplaintDraftById({});
+        setRetentionNotice(null);
         setConsentDecisions([]);
-        setAgentLogs([]);
+        setFirestoreAgentLogs([]);
+        setServerAgentLogs([]);
         setFirestoreUsageMetrics([]);
         setServerUsageMetrics([]);
         setPolicies([]);
@@ -424,13 +587,9 @@ export default function App() {
             ordersRef.current = merged;
             setOrders(merged);
           },
-          onIncidents: (rows) =>
-            setIncidents((prev) => [
-              ...rows,
-              ...prev.filter((p) => p.id.startsWith("local-inc-")),
-            ]),
+          onIncidents: (rows) => setFirestoreIncidents(rows),
           onConsentDecisions: (rows) => setConsentDecisions(rows),
-          onAgentLogs: (rows) => setAgentLogs(rows),
+          onAgentLogs: (rows) => setFirestoreAgentLogs(rows),
           onUsageMetrics: (rows) => setFirestoreUsageMetrics(rows),
           onUserGovernanceUpdate: (patch) => {
             setPersistedGovernanceRole(patch.governanceRole);
@@ -479,6 +638,7 @@ export default function App() {
           },
         });
         void refreshServerUsageMetrics();
+        void refreshServerIncidentsAndLogs();
       } catch (err) {
         console.error("Failed to initialize Firestore state:", err);
         setAuthError(
@@ -537,7 +697,10 @@ export default function App() {
   );
 
   const appendIncident = useCallback(
-    (entry: Omit<IncidentEntry, "id" | "time">) => {
+    (
+      entry: Omit<IncidentEntry, "id" | "time">,
+      options?: { skipServerRecord?: boolean }
+    ) => {
       const piiMasked = consentPrefsRef.current.piiMaskingEnabled;
       const cleanEntry: Omit<IncidentEntry, "id" | "time"> = {
         ...entry,
@@ -547,16 +710,50 @@ export default function App() {
           : undefined,
       };
       const timeLabel = currentTimestampLabel();
-      setIncidents((prev) => [
+      const prefix = options?.skipServerRecord ? "voice-inc-" : "local-inc-";
+      const localId = `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setLocalIncidents((prev) => [
         {
-          id: `local-inc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: localId,
           time: timeLabel,
+          createdAtMs: Date.now(),
           ...cleanEntry,
         },
         ...prev,
       ]);
+
+      if (!firebaseUidRef.current) return;
+
+      if (options?.skipServerRecord) {
+        window.setTimeout(() => {
+          void refreshServerIncidentsAndLogs();
+        }, 350);
+        return;
+      }
+
+      void recordServerIncident({
+        orderId: cleanEntry.orderId,
+        platform: cleanEntry.platform,
+        action: cleanEntry.action,
+        reason: cleanEntry.reason,
+        evidence: cleanEntry.evidence,
+        complaintDraft: cleanEntry.complaintDraft,
+        piiMaskingEnabled: piiMasked,
+      })
+        .then((saved) => {
+          setServerIncidents((prev) => [
+            saved,
+            ...prev.filter((item) => item.id !== saved.id),
+          ]);
+          setLocalIncidents((prev) =>
+            prev.filter((item) => item.id !== localId)
+          );
+        })
+        .catch(() => {
+          // Keep optimistic local incident if server persistence fails.
+        });
     },
-    []
+    [refreshServerIncidentsAndLogs]
   );
 
   const persistAddressState = useCallback(
@@ -843,15 +1040,19 @@ export default function App() {
         }
 
         void dispatchPlatformWebhook(order.id, decision);
-        appendIncident({
-          orderId: order.id,
-          platform: order.platform,
-          action: decision === "approve" ? "Order Approved" : "Order Rejected",
-          reason:
-            reasonNote ??
-            `Explicitly confirmed (${channel === "voice" ? "voice" : "human review"}) · ${agentRes.notice}`,
-          evidence: buildOrderEvidence(order),
-        });
+        void refreshServerIncidentsAndLogs();
+        appendIncident(
+          {
+            orderId: order.id,
+            platform: order.platform,
+            action: decision === "approve" ? "Order Approved" : "Order Rejected",
+            reason:
+              reasonNote ??
+              `Explicitly confirmed (${channel === "voice" ? "voice" : "human review"}) · ${agentRes.notice}`,
+            evidence: buildOrderEvidence(order),
+          },
+          { skipServerRecord: channel === "voice" }
+        );
       } catch (err) {
         const current = ordersRef.current.find((o) => o.id === order.id);
         if (!current || !isTerminalStatus(current.status)) {
@@ -955,12 +1156,15 @@ export default function App() {
           } else if (orderRef) {
             recordDecisionTiming();
             void dispatchPlatformWebhook(orderRef, "approve");
-            appendIncident({
-              orderId: orderRef,
-              platform: "System",
-              action: "Order Approved",
-              reason,
-            });
+            appendIncident(
+              {
+                orderId: orderRef,
+                platform: "System",
+                action: "Order Approved",
+                reason,
+              },
+              { skipServerRecord: true }
+            );
           }
           break;
         }
@@ -1047,13 +1251,16 @@ export default function App() {
               setOrders((prev) => [reportedOrder, ...prev]);
             }
             void dispatchPlatformWebhook(newOrderId, "reject");
-            appendIncident({
-              orderId: newOrderId,
-              platform: inferredPlatform,
-              action: "Order Rejected",
-              reason,
-              evidence: `Unwanted delivery report: ${orderRef}`,
-            });
+            appendIncident(
+              {
+                orderId: newOrderId,
+                platform: inferredPlatform,
+                action: "Order Rejected",
+                reason,
+                evidence: `Unwanted delivery report: ${orderRef}`,
+              },
+              { skipServerRecord: true }
+            );
           }
           break;
         }
@@ -1133,14 +1340,17 @@ export default function App() {
               void dispatchPlatformWebhook(matched.id, "reject");
             }
           }
-          appendIncident({
-            orderId: matched?.id ?? (orderRef || sender),
-            platform: matched?.platform ?? "System",
-            action: "Sender Blocked",
-            reason,
-            evidence:
-              buildOrderEvidence(matched) ?? `Blocked sender: ${sender}`,
-          });
+          appendIncident(
+            {
+              orderId: matched?.id ?? (orderRef || sender),
+              platform: matched?.platform ?? "System",
+              action: "Sender Blocked",
+              reason,
+              evidence:
+                buildOrderEvidence(matched) ?? `Blocked sender: ${sender}`,
+            },
+            { skipServerRecord: true }
+          );
           break;
         }
         case "set_policy": {
@@ -1179,13 +1389,16 @@ export default function App() {
                 );
               }
             }
-            appendIncident({
-              orderId: "Policy",
-              platform: "System",
-              action: "Policy Set",
-              reason: `${rule} — ${reason}`,
-              evidence: `Rule persisted for ${residentProfileRef.current.address}`,
-            });
+            appendIncident(
+              {
+                orderId: "Policy",
+                platform: "System",
+                action: "Policy Set",
+                reason: `${rule} — ${reason}`,
+                evidence: `Rule persisted for ${residentProfileRef.current.address}`,
+              },
+              { skipServerRecord: true }
+            );
           }
           break;
         }
@@ -1209,13 +1422,16 @@ export default function App() {
             policiesRef.current,
             nextLock
           );
-          appendIncident({
-            orderId: "Address",
-            platform: "System",
-            action: `Address Locked (${hours}h)`,
-            reason,
-            evidence: residentProfileRef.current.address,
-          });
+          appendIncident(
+            {
+              orderId: "Address",
+              platform: "System",
+              action: `Address Locked (${hours}h)`,
+              reason,
+              evidence: residentProfileRef.current.address,
+            },
+            { skipServerRecord: true }
+          );
           break;
         }
         case "alert_contact": {
@@ -1229,13 +1445,16 @@ export default function App() {
           );
           const matched = findOrder(orderRef);
           const contact = `${residentProfileRef.current.emergencyContactName} (${residentProfileRef.current.emergencyContactPhone})`;
-          appendIncident({
-            orderId: matched?.id ?? orderRef,
-            platform: matched?.platform ?? "System",
-            action: "Emergency Contact Alerted",
-            reason: `${reason} — "${message}"`,
-            evidence: `Simulated SMS/alert sent to ${contact}`,
-          });
+          appendIncident(
+            {
+              orderId: matched?.id ?? orderRef,
+              platform: matched?.platform ?? "System",
+              action: "Emergency Contact Alerted",
+              reason: `${reason} — "${message}"`,
+              evidence: `Simulated SMS/alert sent to ${contact}`,
+            },
+            { skipServerRecord: true }
+          );
           break;
         }
         case "log_incident": {
@@ -1244,13 +1463,16 @@ export default function App() {
           const action = String(args.action ?? "Incident Logged");
           const reason = String(args.reason ?? "Logged during guardian call");
           const matched = findOrder(orderRef);
-          appendIncident({
-            orderId: matched?.id ?? orderRef,
-            platform: matched?.platform ?? "System",
-            action,
-            reason,
-            evidence: buildOrderEvidence(matched),
-          });
+          appendIncident(
+            {
+              orderId: matched?.id ?? orderRef,
+              platform: matched?.platform ?? "System",
+              action,
+              reason,
+              evidence: buildOrderEvidence(matched),
+            },
+            { skipServerRecord: true }
+          );
           break;
         }
         case "end_call": {
@@ -1277,9 +1499,10 @@ export default function App() {
       }
       window.setTimeout(() => {
         void refreshServerUsageMetrics();
-      }, 400);
+        void refreshServerIncidentsAndLogs();
+      }, 450);
     },
-    [refreshServerUsageMetrics]
+    [refreshServerIncidentsAndLogs, refreshServerUsageMetrics]
   );
 
   const {
@@ -1567,45 +1790,20 @@ export default function App() {
     [addressLock, orders, policies, residentProfile, startCall]
   );
 
-  const handleSimulateOrder = useCallback(
-    async (platform: DeliveryPlatform) => {
-      if (governanceRoleRef.current === "auditor") {
-        setRiskError(
-          "Auditor role is read-only. Switch to Owner or Guardian role to simulate deliveries."
-        );
-        return;
-      }
-
-      setMicNotice(null);
-      setRiskError(null);
-      const shouldPrewarm =
-        !emergencyStopRef.current &&
-        consentPrefsRef.current.voiceScreeningEnabled &&
-        callStatusRef.current !== "active" &&
-        callStatusRef.current !== "connecting";
-
-      let prewarmErrorMsg: string | null = null;
-      const prewarmPromise: Promise<PrewarmedAudio | null> = shouldPrewarm
-        ? prewarmCallAudio().catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            console.warn("Prewarm microphone unavailable:", msg);
-            prewarmErrorMsg = /dismissed/i.test(msg)
-              ? "Microphone permission prompt was dismissed. Allow microphone access in your browser site settings, then click Call me to review order."
-              : "Microphone access was blocked. Allow microphone permission to take the automatic verification call.";
-            return null;
-          })
-        : Promise.resolve(null);
-
-      const seq = ++orderSeqRef.current;
-      const orderId = `ORD-${4800 + seq}`;
-      const { orderDraft, consentRequest } = createSimulatedOrderCandidate(
-        platform,
-        orderId,
-        residentProfileRef.current.address
-      );
-
+  const executeSimulatedCandidate = useCallback(
+    async (
+      orderDraft: Omit<
+        DeliveryOrder,
+        "status" | "platformStatus" | "consentDecision"
+      >,
+      consentRequest: ReturnType<
+        typeof createSimulatedOrderCandidate
+      >["consentRequest"],
+      prewarmedPromise: Promise<PrewarmedAudio | null>,
+      getPrewarmError: () => string | null
+    ) => {
       setAnalyzingRisk(true);
-      lastConsentPlatformRef.current = platform;
+      lastConsentPlatformRef.current = orderDraft.platform;
       setIntegrationSnapshot((prev) => ({
         ...prev,
         consentRequest,
@@ -1637,7 +1835,7 @@ export default function App() {
               consentPreferences: consentPrefsRef.current,
             },
           }),
-          prewarmPromise,
+          prewarmedPromise,
         ]);
 
         const consentResult: ConsentCheckResponse = {
@@ -1655,6 +1853,7 @@ export default function App() {
 
         lastConsentPlatformRef.current = null;
         upsertServerUsageMetric(agentResult.usageMetric);
+        void refreshServerIncidentsAndLogs();
         setIntegrationSnapshot((prev) => ({
           ...prev,
           consentRequest,
@@ -1695,7 +1894,6 @@ export default function App() {
         const uid = firebaseUidRef.current;
         let persistedOrder: DeliveryOrder = createdOrder;
         if (uid) {
-          // Ensure deliveryEvents doc exists with a unique user-scoped ID BEFORE creating consentDecisions or scheduling timers
           const savedEventId = await createDeliveryEventInFirestore(
             uid,
             createdOrder
@@ -1778,7 +1976,7 @@ export default function App() {
             });
           } else {
             setMicNotice(
-              prewarmErrorMsg ??
+              getPrewarmError() ??
                 `Order ${persistedOrder.id} held for explicit consent. Allow microphone access or confirm in Governance.`
             );
           }
@@ -1786,7 +1984,7 @@ export default function App() {
           releasePrewarmedAudio(prewarmed);
         }
       } catch (err) {
-        const prewarmed = await prewarmPromise.catch(() => null);
+        const prewarmed = await prewarmedPromise.catch(() => null);
         if (prewarmed) {
           releasePrewarmedAudio(prewarmed);
         }
@@ -1800,8 +1998,344 @@ export default function App() {
         setAnalyzingRisk(false);
       }
     },
-    [appendIncident, buildOrderEvidence, startCall]
+    [
+      appendIncident,
+      buildOrderEvidence,
+      refreshServerIncidentsAndLogs,
+      startCall,
+      upsertServerUsageMetric,
+    ]
   );
+
+  const preparePrewarmForSimulation = useCallback(() => {
+    const shouldPrewarm =
+      !emergencyStopRef.current &&
+      consentPrefsRef.current.voiceScreeningEnabled &&
+      callStatusRef.current !== "active" &&
+      callStatusRef.current !== "connecting";
+
+    let prewarmErrorMsg: string | null = null;
+    const prewarmPromise: Promise<PrewarmedAudio | null> = shouldPrewarm
+      ? prewarmCallAudio().catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("Prewarm microphone unavailable:", msg);
+          prewarmErrorMsg = /dismissed/i.test(msg)
+            ? "Microphone permission prompt was dismissed. Allow microphone access in your browser site settings, then click Call me to review order."
+            : "Microphone access was blocked. Allow microphone permission to take the automatic verification call.";
+          return null;
+        })
+      : Promise.resolve(null);
+
+    return {
+      prewarmPromise,
+      getPrewarmError: () => prewarmErrorMsg,
+    };
+  }, []);
+
+  const handleSimulateOrder = useCallback(
+    async (platform: DeliveryPlatform) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError(
+          "Auditor role is read-only. Switch to Owner or Guardian role to simulate deliveries."
+        );
+        return;
+      }
+
+      setMicNotice(null);
+      setRiskError(null);
+      const { prewarmPromise, getPrewarmError } = preparePrewarmForSimulation();
+      const seq = ++orderSeqRef.current;
+      const orderId = `ORD-${4800 + seq}`;
+      const { orderDraft, consentRequest } = createSimulatedOrderCandidate(
+        platform,
+        orderId,
+        residentProfileRef.current.address
+      );
+      await executeSimulatedCandidate(
+        orderDraft,
+        consentRequest,
+        prewarmPromise,
+        getPrewarmError
+      );
+    },
+    [executeSimulatedCandidate, preparePrewarmForSimulation]
+  );
+
+  const handleSimulateCustomOrder = useCallback(
+    async (input: CustomOrderInput) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError(
+          "Auditor role is read-only. Switch to Owner or Guardian role to simulate deliveries."
+        );
+        return;
+      }
+
+      setMicNotice(null);
+      setRiskError(null);
+      const { prewarmPromise, getPrewarmError } = preparePrewarmForSimulation();
+      const seq = ++orderSeqRef.current;
+      const orderId = `ORD-${4800 + seq}`;
+      const { orderDraft, consentRequest } = createCustomOrderCandidate({
+        ...input,
+        orderId,
+        address: residentProfileRef.current.address,
+      });
+      await executeSimulatedCandidate(
+        orderDraft,
+        consentRequest,
+        prewarmPromise,
+        getPrewarmError
+      );
+    },
+    [executeSimulatedCandidate, preparePrewarmForSimulation]
+  );
+
+  const handleTrustSender = useCallback(
+    async (sender: string, order: DeliveryOrder) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError("Auditor role is read-only.");
+        return;
+      }
+      const cleanSender = sender.trim();
+      if (!cleanSender) return;
+      const currentProfile = residentProfileRef.current;
+      const alreadyTrusted = currentProfile.trustedSenders.some(
+        (s) => s.trim().toLowerCase() === cleanSender.toLowerCase()
+      );
+      if (alreadyTrusted) return;
+
+      const nextProfile: ResidentProfile = {
+        ...currentProfile,
+        trustedSenders: [cleanSender, ...currentProfile.trustedSenders].slice(
+          0,
+          30
+        ),
+      };
+      residentProfileRef.current = nextProfile;
+      setResidentProfile(nextProfile);
+
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        try {
+          await saveProfileAndAddressToFirestore(
+            uid,
+            nextProfile,
+            hasCompletedSetup,
+            blockedSendersRef.current,
+            policiesRef.current,
+            addressLockRef.current
+          );
+        } catch (err) {
+          reportFirestoreWriteError(err, `Failed adding ${cleanSender} to trusted senders`);
+        }
+      }
+      appendIncident({
+        orderId: order.id,
+        platform: order.platform,
+        action: "Sender Trusted",
+        reason: `Resident marked "${cleanSender}" as a trusted sender.`,
+        evidence: buildOrderEvidence(order),
+      });
+    },
+    [appendIncident, buildOrderEvidence, hasCompletedSetup, reportFirestoreWriteError]
+  );
+
+  const handleUnblockSender = useCallback(
+    (sender: string) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError("Auditor role is read-only.");
+        return;
+      }
+      const cleanSender = sender.trim();
+      const nextBlocked = blockedSendersRef.current.filter(
+        (s) => s.trim().toLowerCase() !== cleanSender.toLowerCase()
+      );
+      if (nextBlocked.length === blockedSendersRef.current.length) return;
+      blockedSendersRef.current = nextBlocked;
+      setBlockedSenders(nextBlocked);
+      persistAddressState(
+        nextBlocked,
+        policiesRef.current,
+        addressLockRef.current
+      );
+      appendIncident({
+        orderId: "Address",
+        platform: "System",
+        action: "Sender Unblocked",
+        reason: `Resident unblocked "${cleanSender}" from doorstep blocklist.`,
+        evidence: residentProfileRef.current.address,
+      });
+    },
+    [appendIncident, persistAddressState]
+  );
+
+  const handleBlockSenderFromOrder = useCallback(
+    (sender: string, order: DeliveryOrder) => {
+      if (governanceRoleRef.current === "auditor") {
+        setRiskError("Auditor role is read-only.");
+        return;
+      }
+      if (emergencyStopRef.current) {
+        setRiskError("Emergency Stop is active.");
+        return;
+      }
+      const cleanSender = sender.trim();
+      if (!cleanSender) return;
+      const alreadyBlocked = blockedSendersRef.current.some(
+        (s) => s.trim().toLowerCase() === cleanSender.toLowerCase()
+      );
+      const nextBlocked = alreadyBlocked
+        ? blockedSendersRef.current
+        : [cleanSender, ...blockedSendersRef.current].slice(0, 50);
+      blockedSendersRef.current = nextBlocked;
+      setBlockedSenders(nextBlocked);
+      persistAddressState(
+        nextBlocked,
+        policiesRef.current,
+        addressLockRef.current
+      );
+
+      const uid = firebaseUidRef.current;
+      if (
+        !isTerminalStatus(order.status) &&
+        !inFlightOrderActionsRef.current.has(order.id)
+      ) {
+        inFlightOrderActionsRef.current.add(order.id);
+        processedTimeoutIdsRef.current.add(order.id);
+        const applyBlock = (list: DeliveryOrder[]) =>
+          list.map((o) =>
+            o.id === order.id
+              ? {
+                  ...o,
+                  status: "Sender Blocked" as const,
+                  platformStatus: "cancelled" as const,
+                  confirmationState: "confirmed" as const,
+                  holdExpiresAt: null,
+                }
+              : o
+          );
+        ordersRef.current = applyBlock(ordersRef.current);
+        setOrders((prev) => applyBlock(prev));
+
+        if (uid && order.firestoreId) {
+          void updateDeliveryEventInFirestore(order, {
+            status: "Sender Blocked",
+            platformStatus: "cancelled",
+            confirmationState: "confirmed",
+            holdExpiresAt: 0,
+          })
+            .then(() =>
+              recordConsentDecisionInFirestore(uid, {
+                deliveryEventId: order.firestoreId!,
+                orderId: order.id,
+                decision: "block",
+                channel: "human_review",
+                explicitConfirmation: true,
+                reason: `Sender "${cleanSender}" blocked from dashboard`,
+                platformConfirmed: false,
+                providerMode: order.providerMode ?? "simulated",
+              })
+            )
+            .catch((e) =>
+              reportFirestoreWriteError(
+                e,
+                `Failed saving sender block for ${order.id}`
+              )
+            )
+            .finally(() => {
+              inFlightOrderActionsRef.current.delete(order.id);
+            });
+        } else {
+          inFlightOrderActionsRef.current.delete(order.id);
+        }
+
+        if (!sentWebhookOrderIdsRef.current.has(order.id)) {
+          sentWebhookOrderIdsRef.current.add(order.id);
+          void dispatchPlatformWebhook(order.id, "reject");
+        }
+      }
+
+      appendIncident({
+        orderId: order.id,
+        platform: order.platform,
+        action: "Sender Blocked",
+        reason: `Resident blocked "${cleanSender}" for future deliveries.`,
+        evidence: buildOrderEvidence(order),
+      });
+    },
+    [
+      appendIncident,
+      buildOrderEvidence,
+      dispatchPlatformWebhook,
+      persistAddressState,
+      reportFirestoreWriteError,
+    ]
+  );
+
+  const handleGenerateComplaintDraft = useCallback(
+    async (incident: IncidentEntry) => {
+      if (draftingIncidentId) return;
+      setDraftingIncidentId(incident.id);
+      try {
+        const draft = await generateIncidentComplaintDraft({
+          incidentId: incident.id,
+          orderId: incident.orderId,
+          platform: incident.platform,
+          action: incident.action,
+          reason: incident.reason,
+          evidence: incident.evidence,
+          residentName: residentProfileRef.current.residentName,
+          address: residentProfileRef.current.address,
+        });
+        setComplaintDraftById((prev) => ({
+          ...prev,
+          [incident.id]: draft,
+        }));
+        setServerIncidents((prev) =>
+          prev.map((item) =>
+            item.id === incident.id
+              ? { ...item, complaintDraft: draft }
+              : item
+          )
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Unable to generate complaint draft.";
+        setRiskError(msg);
+      } finally {
+        setDraftingIncidentId(null);
+      }
+    },
+    [draftingIncidentId]
+  );
+
+  const handleEnforceRetention = useCallback(async () => {
+    if (governanceRoleRef.current === "auditor") return;
+    setSavingGovernance(true);
+    setRetentionNotice(null);
+    try {
+      const result = await enforceRetentionPolicy(
+        consentPrefsRef.current.retentionDays
+      );
+      await Promise.all([
+        refreshServerUsageMetrics(),
+        refreshServerIncidentsAndLogs(),
+      ]);
+      setRetentionNotice(
+        `Applied ${consentPrefsRef.current.retentionDays}d retention: pruned ${result.prunedCount} older ${result.prunedCount === 1 ? "record" : "records"}.`
+      );
+    } catch (err) {
+      reportFirestoreWriteError(err, "Failed applying retention window");
+    } finally {
+      setSavingGovernance(false);
+    }
+  }, [
+    refreshServerIncidentsAndLogs,
+    refreshServerUsageMetrics,
+    reportFirestoreWriteError,
+  ]);
 
   const handleClearOrders = useCallback(() => {
     if (governanceRoleRef.current === "auditor") {
@@ -2672,6 +3206,7 @@ export default function App() {
                   riskError={riskError}
                   activeOrderId={activeOrder?.id}
                   blockedSenders={blockedSenders}
+                  trustedSenders={residentProfile.trustedSenders}
                   autoCancelEnabled={residentProfile.rules.autoCancelOnTimeout}
                   nowMs={nowMs}
                   canAct={canMutate}
@@ -2695,12 +3230,27 @@ export default function App() {
                   onSimulateOrder={(platform) =>
                     void handleSimulateOrder(platform)
                   }
+                  onSimulateCustomOrder={(input) =>
+                    void handleSimulateCustomOrder(input)
+                  }
+                  onUnblockSender={handleUnblockSender}
+                  onTrustSender={(sender, order) =>
+                    void handleTrustSender(sender, order)
+                  }
+                  onBlockSender={handleBlockSenderFromOrder}
                   onClearOrders={handleClearOrders}
                 />
 
                 <IntegrationView snapshot={integrationSnapshot} />
 
-                <IncidentHistory incidents={incidents} />
+                <IncidentHistory
+                  incidents={incidents}
+                  canAct={canMutate}
+                  draftingId={draftingIncidentId}
+                  onGenerateComplaintDraft={(incident) =>
+                    void handleGenerateComplaintDraft(incident)
+                  }
+                />
               </div>
             </div>
           </>
@@ -2716,6 +3266,9 @@ export default function App() {
             agentLogs={agentLogs}
             consentDecisions={consentDecisions}
             savingGovernance={savingGovernance}
+            retentionFilteredCount={retentionFilteredCount}
+            retentionNotice={retentionNotice}
+            onEnforceRetention={() => void handleEnforceRetention()}
             onChangeRole={(r) => void handleChangeGovernanceRole(r)}
             onToggleEmergencyStop={() => void handleToggleEmergencyStop()}
             onUpdateConsentPreferences={(prefs) =>

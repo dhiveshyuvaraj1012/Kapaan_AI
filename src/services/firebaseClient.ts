@@ -1133,11 +1133,12 @@ export function subscribeUserCollections(
       const rows = snap.docs
         .map((docSnap) => {
           const d = docSnap.data() as Record<string, unknown>;
+          const createdMs = timestampToMs(d.createdAt ?? d.timestamp);
           return {
-            _createdMs: timestampToMs(d.createdAt),
+            _createdMs: createdMs,
             entry: {
               id: docSnap.id,
-              time: String(d.timeLabel ?? timestampToLabel(d.createdAt)),
+              time: String(d.timeLabel ?? timestampToLabel(d.createdAt ?? d.timestamp)),
               orderId: String(d.orderId ?? "System"),
               platform: String(d.platform ?? "System") as
                 | DeliveryPlatform
@@ -1145,6 +1146,8 @@ export function subscribeUserCollections(
               action: String(d.action ?? ""),
               reason: String(d.reason ?? ""),
               evidence: d.evidence ? String(d.evidence) : undefined,
+              complaintDraft: d.complaintDraft ? String(d.complaintDraft) : undefined,
+              createdAtMs: createdMs,
             } satisfies IncidentEntry,
           };
         })
@@ -1195,8 +1198,9 @@ export function subscribeUserCollections(
       const rows = snap.docs
         .map((docSnap) => {
           const d = docSnap.data() as Record<string, unknown>;
+          const createdMs = timestampToMs(d.createdAt ?? d.timestamp);
           return {
-            _createdMs: timestampToMs(d.createdAt),
+            _createdMs: createdMs,
             entry: {
               id: docSnap.id,
               orderId: String(d.orderId ?? ""),
@@ -1212,7 +1216,8 @@ export function subscribeUserCollections(
               latencyMs: Number(d.latencyMs ?? 0),
               piiMasked: Boolean(d.piiMasked),
               simulatedPlatform: Boolean(d.simulatedPlatform),
-              createdAtLabel: timestampToLabel(d.createdAt),
+              createdAtLabel: timestampToLabel(d.createdAt ?? d.timestamp),
+              createdAtMs: createdMs,
             } satisfies AgentExecutionLogEntry,
           };
         })

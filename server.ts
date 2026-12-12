@@ -135,6 +135,36 @@ interface UsageMetricDto {
   createdAtMs?: number;
 }
 
+interface IncidentDto {
+  id: string;
+  time: string;
+  orderId: string;
+  platform: string;
+  action: string;
+  reason: string;
+  evidence?: string;
+  complaintDraft?: string;
+  createdAtMs: number;
+}
+
+interface AgentLogDto {
+  id: string;
+  orderId: string;
+  toolName: string;
+  stepPhase: string;
+  status: "success" | "blocked" | "awaiting_confirmation" | "error";
+  inputSummary: string;
+  outputSummary: string;
+  modelName: string;
+  promptTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  piiMasked: boolean;
+  simulatedPlatform: boolean;
+  createdAtLabel: string;
+  createdAtMs: number;
+}
+
 interface InitPayload {
   focusedOrder?: OrderPayload | null;
   reportUnwantedMode?: boolean;
@@ -1718,6 +1748,8 @@ const {
 } = initFirebaseAdmin();
 
 const serverUsageMetricsByUser = new Map<string, UsageMetricDto[]>();
+const serverIncidentsByUser = new Map<string, IncidentDto[]>();
+const serverAgentLogsByUser = new Map<string, AgentLogDto[]>();
 
 function recordServerUsageMetric(userId: string, metric: UsageMetricDto): void {
   const existing = serverUsageMetricsByUser.get(userId) ?? [];
@@ -1726,6 +1758,24 @@ function recordServerUsageMetric(userId: string, metric: UsageMetricDto): void {
     ...existing.filter((item) => item.id !== metric.id),
   ].slice(0, 100);
   serverUsageMetricsByUser.set(userId, next);
+}
+
+function recordServerIncidentCache(userId: string, incident: IncidentDto): void {
+  const existing = serverIncidentsByUser.get(userId) ?? [];
+  const next = [
+    incident,
+    ...existing.filter((item) => item.id !== incident.id),
+  ].slice(0, 150);
+  serverIncidentsByUser.set(userId, next);
+}
+
+function recordServerAgentLogCache(userId: string, log: AgentLogDto): void {
+  const existing = serverAgentLogsByUser.get(userId) ?? [];
+  const next = [
+    log,
+    ...existing.filter((item) => item.id !== log.id),
+  ].slice(0, 200);
+  serverAgentLogsByUser.set(userId, next);
 }
 
 function formatCurrentTimeLabel(): string {
@@ -1854,11 +1904,35 @@ async function persistAgentWorkflowAudit(params: {
   };
   recordServerUsageMetric(userId, metricDto);
 
+  const timeLabel = formatCurrentTimeLabel();
+  const cachedSteps = result.steps.map((step, idx) => {
+    const logId = `log_${nowMs}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const dto: AgentLogDto = {
+      id: logId,
+      orderId: step.orderId || orderId,
+      toolName: step.toolName,
+      stepPhase: step.stepPhase,
+      status: step.status,
+      inputSummary: step.inputSummary,
+      outputSummary: step.outputSummary,
+      modelName: step.modelName,
+      promptTokens: step.promptTokens,
+      outputTokens: step.outputTokens,
+      latencyMs: step.latencyMs,
+      piiMasked: step.piiMasked,
+      simulatedPlatform: step.simulatedPlatform,
+      createdAtLabel: timeLabel,
+      createdAtMs: nowMs + idx,
+    };
+    recordServerAgentLogCache(userId, dto);
+    return { logId, step };
+  });
+
   await commitAdminWriteSafely(`agentWorkflow:${orderId}`, async (db) => {
     const batch = db.batch();
 
-    for (const step of result.steps) {
-      const logRef = db.collection("agentExecutionLogs").doc();
+    for (const { logId, step } of cachedSteps) {
+      const logRef = db.collection("agentExecutionLogs").doc(logId);
       const stepTokens = (step.promptTokens ?? 0) + (step.outputTokens ?? 0);
       const stepCost = estimateTokenCostUsd(
         step.promptTokens ?? 0,
@@ -2070,16 +2144,47 @@ async function persistVoiceToolCall(params: {
     true
   ).slice(0, 360);
   const modelName = getLiveModelName();
-  const timeLabel = new Date().toLocaleTimeString("en-IN", {
+  const nowMs = Date.now();
+  const incidentId = `inc_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const logId = `log_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const timeLabel = new Date(nowMs).toLocaleTimeString("en-IN", {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
 
+  recordServerIncidentCache(userId, {
+    id: incidentId,
+    time: timeLabel,
+    orderId,
+    platform,
+    action,
+    reason,
+    evidence,
+    createdAtMs: nowMs,
+  });
+  recordServerAgentLogCache(userId, {
+    id: logId,
+    orderId,
+    toolName,
+    stepPhase: "Live Voice · Tool Call",
+    status: "success",
+    inputSummary: maskPiiServer(JSON.stringify(args), true).slice(0, 400),
+    outputSummary: maskPiiServer(`${action} — ${reason}`, true).slice(0, 400),
+    modelName,
+    promptTokens: 0,
+    outputTokens: 0,
+    latencyMs: 0,
+    piiMasked: true,
+    simulatedPlatform: true,
+    createdAtLabel: timeLabel,
+    createdAtMs: nowMs,
+  });
+
   await commitAdminWriteSafely(`voiceTool:${toolName}:${orderId}`, async (db) => {
     const batch = db.batch();
 
-    const incidentRef = db.collection("incidents").doc();
+    const incidentRef = db.collection("incidents").doc(incidentId);
     batch.set(incidentRef, {
       userId,
       orderId,
@@ -2094,7 +2199,7 @@ async function persistVoiceToolCall(params: {
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    const logRef = db.collection("agentExecutionLogs").doc();
+    const logRef = db.collection("agentExecutionLogs").doc(logId);
     batch.set(logRef, {
       userId,
       orderId,
@@ -2120,6 +2225,72 @@ async function persistVoiceToolCall(params: {
 
     await batch.commit();
   });
+}
+
+async function persistManualIncident(params: {
+  userId: string;
+  orderId: string;
+  platform: string;
+  action: string;
+  reason: string;
+  evidence?: string;
+  complaintDraft?: string;
+  piiMasked: boolean;
+}): Promise<IncidentDto> {
+  const nowMs = Date.now();
+  const incidentId = `inc_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+  const timeLabel = new Date(nowMs).toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const cleanOrderId = String(params.orderId || "System").trim().slice(0, 80) || "System";
+  const cleanPlatform = String(params.platform || "System").trim().slice(0, 40) || "System";
+  const cleanAction = String(params.action || "Incident Logged").trim().slice(0, 100) || "Incident Logged";
+  const cleanReason = maskPiiServer(
+    String(params.reason || "Recorded by guardian").trim().slice(0, 300),
+    params.piiMasked
+  );
+  const cleanEvidence = maskPiiServer(
+    String(params.evidence ?? "channel=dashboard").trim().slice(0, 360),
+    params.piiMasked
+  );
+  const cleanComplaint = params.complaintDraft
+    ? maskPiiServer(String(params.complaintDraft).trim().slice(0, 1500), params.piiMasked)
+    : undefined;
+
+  const dto: IncidentDto = {
+    id: incidentId,
+    time: timeLabel,
+    orderId: cleanOrderId,
+    platform: cleanPlatform,
+    action: cleanAction,
+    reason: cleanReason,
+    evidence: cleanEvidence,
+    ...(cleanComplaint ? { complaintDraft: cleanComplaint } : {}),
+    createdAtMs: nowMs,
+  };
+  recordServerIncidentCache(params.userId, dto);
+
+  await commitAdminWriteSafely(`incident:${incidentId}`, async (db) => {
+    await db
+      .collection("incidents")
+      .doc(incidentId)
+      .set({
+        userId: params.userId,
+        orderId: cleanOrderId,
+        platform: cleanPlatform,
+        action: cleanAction,
+        reason: cleanReason,
+        evidence: cleanEvidence,
+        ...(cleanComplaint ? { complaintDraft: cleanComplaint } : {}),
+        timeLabel,
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+  });
+
+  return dto;
 }
 
 async function startServer(): Promise<void> {
@@ -2787,6 +2958,319 @@ Return strict JSON with:
     );
     res.json({ metrics: sorted });
   });
+
+  app.get("/api/incidents", async (req: AuthenticatedRequest, res) => {
+    const uid = req.firebaseUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const merged = new Map<string, IncidentDto>();
+    for (const item of serverIncidentsByUser.get(uid) ?? []) {
+      merged.set(item.id, item);
+    }
+
+    if (firebaseAdminDb) {
+      try {
+        const snap = await Promise.race([
+          firebaseAdminDb
+            .collection("incidents")
+            .where("userId", "==", uid)
+            .limit(120)
+            .get(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("ADMIN_READ_TIMEOUT")), 3500)
+          ),
+        ]);
+        for (const docSnap of snap.docs) {
+          const d = docSnap.data() as Record<string, unknown>;
+          const tsObj = (d.createdAt ?? d.timestamp) as
+            | { toMillis?: () => number }
+            | undefined;
+          const createdMs =
+            typeof tsObj?.toMillis === "function"
+              ? tsObj.toMillis()
+              : Date.now();
+          const cachedExisting = merged.get(docSnap.id);
+          merged.set(docSnap.id, {
+            id: docSnap.id,
+            time: String(
+              d.timeLabel ??
+                new Date(createdMs).toLocaleTimeString("en-IN", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                })
+            ),
+            orderId: String(d.orderId ?? "System"),
+            platform: String(d.platform ?? "System"),
+            action: String(d.action ?? ""),
+            reason: String(d.reason ?? ""),
+            evidence: d.evidence ? String(d.evidence) : undefined,
+            complaintDraft:
+              typeof d.complaintDraft === "string"
+                ? d.complaintDraft
+                : cachedExisting?.complaintDraft,
+            createdAtMs: createdMs,
+          });
+        }
+      } catch (err) {
+        console.warn(
+          "Firestore Admin incidents read warning (using server cache):",
+          extractErrorDetails(err)
+        );
+      }
+    }
+
+    const sorted = Array.from(merged.values()).sort(
+      (a, b) => b.createdAtMs - a.createdAtMs
+    );
+    res.json({ incidents: sorted });
+  });
+
+  app.post("/api/incidents", async (req: AuthenticatedRequest, res) => {
+    const uid = req.firebaseUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const action = String(req.body?.action ?? "").trim();
+    const reason = String(req.body?.reason ?? "").trim();
+    if (!action || !reason) {
+      res.status(400).json({ error: "Incident action and reason are required." });
+      return;
+    }
+
+    const incident = await persistManualIncident({
+      userId: uid,
+      orderId: String(req.body?.orderId ?? "System"),
+      platform: String(req.body?.platform ?? "System"),
+      action,
+      reason,
+      evidence:
+        typeof req.body?.evidence === "string" ? req.body.evidence : undefined,
+      complaintDraft:
+        typeof req.body?.complaintDraft === "string"
+          ? req.body.complaintDraft
+          : undefined,
+      piiMasked: req.body?.piiMaskingEnabled !== false,
+    });
+
+    res.status(201).json({ incident });
+  });
+
+  app.get("/api/agent-logs", async (req: AuthenticatedRequest, res) => {
+    const uid = req.firebaseUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const merged = new Map<string, AgentLogDto>();
+    for (const item of serverAgentLogsByUser.get(uid) ?? []) {
+      merged.set(item.id, item);
+    }
+
+    if (firebaseAdminDb) {
+      try {
+        const snap = await Promise.race([
+          firebaseAdminDb
+            .collection("agentExecutionLogs")
+            .where("userId", "==", uid)
+            .limit(150)
+            .get(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("ADMIN_READ_TIMEOUT")), 3500)
+          ),
+        ]);
+        for (const docSnap of snap.docs) {
+          const d = docSnap.data() as Record<string, unknown>;
+          const tsObj = (d.createdAt ?? d.timestamp) as
+            | { toMillis?: () => number }
+            | undefined;
+          const createdMs =
+            typeof tsObj?.toMillis === "function"
+              ? tsObj.toMillis()
+              : Date.now();
+          merged.set(docSnap.id, {
+            id: docSnap.id,
+            orderId: String(d.orderId ?? ""),
+            toolName: String(d.toolName ?? ""),
+            stepPhase: String(d.stepPhase ?? ""),
+            status:
+              (d.status as AgentLogDto["status"]) ?? "success",
+            inputSummary: String(d.inputSummary ?? ""),
+            outputSummary: String(d.outputSummary ?? ""),
+            modelName: String(d.modelName ?? d.model ?? ""),
+            promptTokens: Number(d.promptTokens ?? 0),
+            outputTokens: Number(d.outputTokens ?? 0),
+            latencyMs: Number(d.latencyMs ?? 0),
+            piiMasked: Boolean(d.piiMasked),
+            simulatedPlatform: Boolean(d.simulatedPlatform),
+            createdAtLabel: new Date(createdMs).toLocaleTimeString("en-IN", {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            }),
+            createdAtMs: createdMs,
+          });
+        }
+      } catch (err) {
+        console.warn(
+          "Firestore Admin agentExecutionLogs read warning (using server cache):",
+          extractErrorDetails(err)
+        );
+      }
+    }
+
+    const sorted = Array.from(merged.values()).sort(
+      (a, b) => b.createdAtMs - a.createdAtMs
+    );
+    res.json({ logs: sorted });
+  });
+
+  app.post(
+    "/api/incidents/complaint-draft",
+    async (req: AuthenticatedRequest, res) => {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+
+      const incidentId =
+        typeof req.body?.incidentId === "string" ? req.body.incidentId : "";
+      const orderId = String(req.body?.orderId ?? "ORD").trim();
+      const platform = String(req.body?.platform ?? "Delivery Platform").trim();
+      const action = String(req.body?.action ?? "Unwanted COD Delivery").trim();
+      const reason = String(req.body?.reason ?? "Unrequested parcel").trim();
+      const evidence = String(req.body?.evidence ?? "").trim();
+      const residentName = String(req.body?.residentName ?? "Resident").trim();
+      const address = String(req.body?.address ?? "Registered Address").trim();
+
+      const buildFallbackDraft = () =>
+        `Subject: Unsolicited / Fraudulent COD Parcel Report (${platform} - ${orderId})\n\nTo ${platform} Trust & Safety / National Consumer Helpline (1915),\nI am reporting an unauthorized Cash-on-Delivery delivery attempt flagged and rejected by Kaapaan AI at ${address}.\n- Order Reference: ${orderId}\n- Action Recorded: ${action}\n- Details: ${reason}${evidence ? `\n- Evidence: ${evidence}` : ""}\n\nPlease investigate the originating sender/seller account for unsolicited COD brushing or scam activity and ensure no charges or penalties are linked to ${residentName}.`;
+
+      let complaintDraft = buildFallbackDraft();
+
+      if (isGeminiConfigured()) {
+        try {
+          const ai = createStandardGenAIClient();
+          const { response } = await generateWithRetry(ai, (model) => ({
+            model,
+            contents: `Draft a crisp, polite, formal 5-6 line complaint note for an Indian resident (${residentName}, ${address}) to submit to ${platform} Grievance Support / National Consumer Helpline (1915) / Cyber Crime (1930) regarding an unsolicited or suspicious COD delivery.
+Order ID: ${orderId}
+Platform: ${platform}
+Action Taken: ${action}
+Reason: ${reason}
+Evidence: ${evidence || "Flagged COD arrival"}
+Rules: Plain text only, include a concise Subject line, state clearly the resident did not authorize the COD parcel and rejected it via Kaapaan AI, and ask to block/investigate the sender. Do not invent fake tracking URLs or police FIR numbers.`,
+            config: {
+              ...getThinkingConfigForModel(model),
+            },
+          }));
+          const text = (response.text ?? "").trim();
+          if (text.length >= 40) {
+            complaintDraft = text.slice(0, 1500);
+          }
+        } catch (err) {
+          console.warn(
+            "Complaint draft Gemini fallback used:",
+            extractErrorDetails(err)
+          );
+        }
+      }
+
+      if (incidentId) {
+        const list = serverIncidentsByUser.get(uid) ?? [];
+        const updated = list.map((item) =>
+          item.id === incidentId ? { ...item, complaintDraft } : item
+        );
+        serverIncidentsByUser.set(uid, updated);
+      }
+
+      res.json({ complaintDraft });
+    }
+  );
+
+  app.post(
+    "/api/governance/enforce-retention",
+    async (req: AuthenticatedRequest, res) => {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+
+      const rawDays = Number(req.body?.retentionDays);
+      const retentionDays: 7 | 30 | 90 =
+        rawDays === 7 || rawDays === 90 ? rawDays : 30;
+      const cutoffMs = Date.now() - retentionDays * 86_400_000;
+      let prunedCount = 0;
+
+      const prevMetrics = serverUsageMetricsByUser.get(uid) ?? [];
+      const keptMetrics = prevMetrics.filter(
+        (m) => (m.createdAtMs ?? Date.now()) >= cutoffMs
+      );
+      prunedCount += prevMetrics.length - keptMetrics.length;
+      serverUsageMetricsByUser.set(uid, keptMetrics);
+
+      const prevIncidents = serverIncidentsByUser.get(uid) ?? [];
+      const keptIncidents = prevIncidents.filter(
+        (inc) => inc.createdAtMs >= cutoffMs
+      );
+      prunedCount += prevIncidents.length - keptIncidents.length;
+      serverIncidentsByUser.set(uid, keptIncidents);
+
+      const prevLogs = serverAgentLogsByUser.get(uid) ?? [];
+      const keptLogs = prevLogs.filter((l) => l.createdAtMs >= cutoffMs);
+      prunedCount += prevLogs.length - keptLogs.length;
+      serverAgentLogsByUser.set(uid, keptLogs);
+
+      await commitAdminWriteSafely(
+        `enforceRetention:${uid}:${retentionDays}d`,
+        async (db) => {
+          const collections = [
+            "usageMetrics",
+            "agentExecutionLogs",
+            "incidents",
+          ];
+          for (const col of collections) {
+            const snap = await db
+              .collection(col)
+              .where("userId", "==", uid)
+              .limit(100)
+              .get();
+            const batch = db.batch();
+            let deletedInCol = 0;
+            for (const docSnap of snap.docs) {
+              const d = docSnap.data() as Record<string, unknown>;
+              const tsObj = (d.createdAt ?? d.timestamp) as
+                | { toMillis?: () => number }
+                | undefined;
+              const docMs =
+                typeof tsObj?.toMillis === "function" ? tsObj.toMillis() : 0;
+              if (docMs > 0 && docMs < cutoffMs) {
+                batch.delete(docSnap.ref);
+                deletedInCol += 1;
+              }
+            }
+            if (deletedInCol > 0) {
+              await batch.commit();
+              prunedCount += deletedInCol;
+            }
+          }
+        }
+      );
+
+      res.json({
+        prunedCount,
+        cutoffIso: new Date(cutoffMs).toISOString(),
+      });
+    }
+  );
 
   app.post("/api/platform-webhook", (req, res) => {
     const orderId = String(req.body?.order_id ?? "").trim();
